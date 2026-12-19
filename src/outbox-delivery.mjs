@@ -81,7 +81,8 @@ export class FederationOutboxWorker {
       summary.claimed = claimed.length
       const outcomes = await Promise.all(claimed.map((item) => this.deliver(item)))
       for (const outcome of outcomes) {
-        summary[outcome] += 1
+        if (outcome === 'lost') summary.lost = (summary.lost ?? 0) + 1
+        else summary[outcome] += 1
       }
       return summary
     } finally {
@@ -150,6 +151,7 @@ export class FederationOutboxWorker {
       })
       return 'delivered'
     } catch (error) {
+      if (error?.code === 'lease_lost') return 'lost'
       const message = error?.name === 'AbortError'
         ? `Federation request timed out after ${this.timeoutMs}ms`
         : `Federation request failed: ${boundedError(error?.message ?? error)}`
@@ -160,7 +162,9 @@ export class FederationOutboxWorker {
   }
 
   fail(item, failure) {
-    const row = this.store.markOutboxFailed({
+    let row
+    try {
+      row = this.store.markOutboxFailed({
       outboxId: item.outboxId,
       workerId: this.workerId,
       ...failure,
@@ -169,7 +173,11 @@ export class FederationOutboxWorker {
       maxDelayMs: this.maxDelayMs,
       jitterRatio: this.jitterRatio,
       random: this.random,
-    })
+      })
+    } catch (error) {
+      if (error?.code === 'lease_lost') return 'lost'
+      throw error
+    }
     return row.state === 'dead' ? 'dead' : 'retried'
   }
 }

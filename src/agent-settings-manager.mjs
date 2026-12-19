@@ -16,8 +16,9 @@ import {
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { loadServiceConfig } from './config.mjs'
+import { effortsForModel, isValidModelEffort } from './model-policy.mjs'
 
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
+const EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
 const MAX_INSTRUCTIONS_BYTES = 100 * 1024
 const MAX_ACTOR_LENGTH = 80
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
@@ -107,7 +108,7 @@ function validatedInstructions(value) {
 
 function validatedEffort(value) {
   if (!EFFORTS.has(value)) {
-    throw fail('invalid_reasoning_effort', 'reasoningEffort must be low, medium, high or xhigh')
+    throw fail('invalid_reasoning_effort', 'reasoningEffort must be none, low, medium, high, xhigh or max')
   }
   return value
 }
@@ -167,7 +168,7 @@ export class AgentSettingsManager {
 
   current() {
     if (this.config.agents.length !== 1) {
-      throw fail('single_agent_required', '0.3.2 settings require exactly one agent', 409)
+      throw fail('single_agent_required', '0.3.5 settings require exactly one agent', 409)
     }
     const agent = this.config.agents[0]
     return {
@@ -177,6 +178,7 @@ export class AgentSettingsManager {
       selectableModels: this.runtime.selectableModels(),
       developerInstructions: agent.developerInstructions,
       reasoningEffort: agent.reasoningEffort,
+      effortsByModel: Object.fromEntries(this.runtime.selectableModels().map((model) => [model, effortsForModel(model)])),
       canRestore: this.backups().length > 0,
     }
   }
@@ -233,6 +235,9 @@ export class AgentSettingsManager {
     const model = validatedModel(payload.model)
     const developerInstructions = validatedInstructions(payload.developerInstructions)
     const reasoningEffort = validatedEffort(payload.reasoningEffort)
+    if (!isValidModelEffort(model, reasoningEffort)) {
+      throw fail('unsupported_model_effort', `reasoningEffort ${reasoningEffort} is unsupported for model ${model}`)
+    }
     const current = this.current()
     if (
       current.model === model
@@ -248,7 +253,7 @@ export class AgentSettingsManager {
         action: 'update',
         transform(root) {
           if (!Array.isArray(root.agents) || root.agents.length !== 1) {
-            throw fail('single_agent_required', '0.3.2 settings require exactly one agent', 409)
+            throw fail('single_agent_required', '0.3.5 settings require exactly one agent', 409)
           }
           root.agents[0].model = model
           root.agents[0].developerInstructions = developerInstructions
@@ -279,7 +284,10 @@ export class AgentSettingsManager {
       }
       const model = validatedModel(root.agents[0].model)
       validatedInstructions(root.agents[0].developerInstructions)
-      validatedEffort(root.agents[0].reasoningEffort)
+      const effort = root.agents[0].reasoningEffort
+      if (!isValidModelEffort(model, effort, { existingConfig: true })) {
+        throw fail('unsupported_model_effort', 'backup reasoningEffort is unsupported for this model')
+      }
       this.runtime.assertModelSelectable(model)
       return this.apply({ actor, action: 'restore', root, sourceBackup: backupName })
     })
@@ -305,7 +313,7 @@ export class AgentSettingsManager {
     try {
       nextConfig = loadServiceConfig(this.configPath)
       if (nextConfig.agents.length !== 1 || nextConfig.agents[0].id !== beforeAgent.id) {
-        throw fail('agent_identity_change_forbidden', 'agent identity cannot change in 0.3.2', 409)
+        throw fail('agent_identity_change_forbidden', 'agent identity cannot change in 0.3.5', 409)
       }
       await this.runtime.reconfigureAgent(nextConfig.agents[0])
       this.config.agents = nextConfig.agents

@@ -1,10 +1,19 @@
+// A submitted Codex turn must not be retried by a new provider turn. The
+// runtime's persistent idempotency state also blocks unsafe replays.
+const NON_REPLAYABLE_ERRORS = new Set([
+  'runtime_indeterminate', 'runtime_run_not_replayable',
+  'turn_timeout', 'turn_interrupt_unconfirmed', 'app_server_exit',
+  'provider_turn_failed', 'runtime_invalid_response', 'rpc_timeout',
+])
+
 export class FederationInboxOrchestrator {
   constructor({
     store,
     runtime,
     systemId,
     workerId,
-    leaseMs = 120_000,
+    leaseMs = 2_700_000,
+    heartbeatIntervalMs = null,
     maxAttempts = 3,
     initialDelayMs = 1_000,
     maxDelayMs = 60_000,
@@ -23,7 +32,15 @@ export class FederationInboxOrchestrator {
     this.runtime = runtime
     this.systemId = systemId
     this.workerId = workerId
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) {
+      throw new TypeError('leaseMs must be a positive safe integer')
+    }
+    const interval = heartbeatIntervalMs ?? Math.max(25, Math.min(30_000, Math.floor(leaseMs / 3)))
+    if (!Number.isSafeInteger(interval) || interval < 1 || interval >= leaseMs) {
+      throw new TypeError('heartbeatIntervalMs must be positive and shorter than leaseMs')
+    }
     this.leaseMs = leaseMs
+    this.heartbeatIntervalMs = interval
     this.maxAttempts = maxAttempts
     this.initialDelayMs = initialDelayMs
     this.maxDelayMs = maxDelayMs
@@ -45,7 +62,10 @@ export class FederationInboxOrchestrator {
       })
       summary.claimed = claimed.length
       const outcomes = await Promise.all(claimed.map((item) => this.execute(item)))
-      for (const outcome of outcomes) summary[outcome] += 1
+      for (const outcome of outcomes) {
+        if (outcome === 'lost') summary.lost = (summary.lost ?? 0) + 1
+        else summary[outcome] += 1
+      }
       return summary
     } finally {
       this.running = false
@@ -53,6 +73,23 @@ export class FederationInboxOrchestrator {
   }
 
   async execute(item) {
+    // A synchronous, owner-fenced renewal cannot overlap the synchronous
+    // completion transaction in this process. Fail closed if storage rejects it.
+    let leaseError = null
+    const heartbeat = setInterval(() => {
+      if (leaseError) return
+      try {
+        this.store.renewClaimedInbox({
+          inboxId: item.inboxId,
+          workerId: this.workerId,
+          leaseMs: this.leaseMs,
+        })
+      } catch (error) {
+        leaseError = error
+        clearInterval(heartbeat)
+      }
+    }, this.heartbeatIntervalMs)
+    heartbeat.unref?.()
     try {
       const result = await this.runtime.run({
         agentId: item.to,
@@ -67,6 +104,8 @@ export class FederationInboxOrchestrator {
         },
         idempotencyKey: `federation-inbox-${item.inboxId}`,
       })
+      // Do not commit a stale result after the worker has lost its lease.
+      if (leaseError) throw leaseError
       this.store.completeClaimedInboxWithReply({
         inboxId: item.inboxId,
         workerId: this.workerId,
@@ -77,17 +116,29 @@ export class FederationInboxOrchestrator {
       })
       return 'completed'
     } catch (error) {
-      const row = this.store.failClaimedInbox({
+      // Losing ownership is NOT an ordinary retryable runtime failure.
+      // Another worker may already own the item; never mutate its state.
+      if (leaseError || error?.code === 'lease_lost') return 'lost'
+      let row
+      try {
+        row = this.store.failClaimedInbox({
         inboxId: item.inboxId,
         workerId: this.workerId,
         errorCode: typeof error?.code === 'string' ? error.code : 'runtime_failed',
+        forceTerminal: NON_REPLAYABLE_ERRORS.has(error?.code),
         maxAttempts: this.maxAttempts,
         initialDelayMs: this.initialDelayMs,
         maxDelayMs: this.maxDelayMs,
         jitterRatio: this.jitterRatio,
         random: this.random,
-      })
+        })
+      } catch (failure) {
+        if (failure?.code === 'lease_lost') return 'lost'
+        throw failure
+      }
       return row.state === 'failed' ? 'failed' : 'retried'
+    } finally {
+      clearInterval(heartbeat)
     }
   }
 }

@@ -35,7 +35,7 @@ function fixture(t) {
     storage: { database: './state.sqlite3' },
     codex: {
       binary: process.execPath,
-      expectedVersion: '0.145.0',
+      expectedVersion: '0.171.0',
       runtimeRoot: workspace,
       imageGenerationRequired: false,
     },
@@ -61,7 +61,7 @@ function fixture(t) {
   const config = loadServiceConfig(configPath)
   const calls = []
   const runtime = {
-    availableModels: new Set(['gpt-5.6-terra', 'gpt-5.6-sol']),
+    availableModels: new Set(["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"]),
     selectableModels() {
       return config.codex.allowedModels.filter((model) => this.availableModels.has(model))
     },
@@ -305,4 +305,28 @@ test('runtime reconfiguration refuses active work and pending approval', async (
   runtime.activeAgents.clear()
   runtime.approvals = { list: () => [{ approvalId: 'pending' }] }
   await assert.rejects(runtime.reconfigureAgent(original), { code: 'approval_pending' })
+})
+
+test('GPT-6.1 Sol medium and high are available while none is rejected atomically', async (t) => {
+  const env = fixture(t)
+  const first = await env.manager.update({
+    actor: 'Istvan', model: 'gpt-6.1-sol', developerInstructions: 'Codex programozó',
+    reasoningEffort: 'medium', confirm: true,
+  })
+  assert.equal(first.settings.model, 'gpt-6.1-sol')
+  assert.equal(first.settings.reasoningEffort, 'medium')
+  assert.deepEqual(first.settings.effortsByModel['gpt-6.1-sol'], ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(first.settings.effortsByModel['gpt-6-luna'].includes('none'), true)
+  await env.manager.update({
+    actor: 'Istvan', model: 'gpt-6.1-sol', developerInstructions: 'Codex programozó',
+    reasoningEffort: 'high', confirm: true,
+  })
+  const unchanged = readFileSync(env.configPath)
+  await assert.rejects(env.manager.update({
+    actor: 'Istvan', model: 'gpt-6.1-sol', developerInstructions: 'Codex programozó',
+    reasoningEffort: 'none', confirm: true,
+  }), { code: 'unsupported_model_effort' })
+  assert.deepEqual(readFileSync(env.configPath), unchanged)
+  assert.equal(env.manager.backups().length, 2)
+  assert.equal(env.calls.length, 2)
 })

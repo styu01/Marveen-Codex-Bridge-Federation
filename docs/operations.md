@@ -1,4 +1,4 @@
-# Federation Bridge 0.3.2 üzemeltetés
+# Federation Bridge 0.3.3 üzemeltetés
 
 ## Állapotellenőrzés
 
@@ -7,7 +7,7 @@ systemctl --user is-active marveen-codex-bridge.service
 curl --fail --silent http://127.0.0.1:3431/readyz | python3 -m json.tool
 ```
 
-Elvárt verzió: `0.3.2`, `status: ready`, `database: true`, `runtime: true`.
+Elvárt verzió: `0.3.3`, `status: ready`, `database: true`, `runtime: true`.
 
 ## Konfiguráció
 
@@ -24,7 +24,7 @@ effort az `agents` bejegyzésben található:
 ```json
 {
   "codex": {
-    "allowedModels": ["gpt-5.6-terra", "gpt-5.6-sol"]
+    "allowedModels": ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"]
   },
   "agents": [{
     "model": "gpt-5.6-terra",
@@ -33,7 +33,7 @@ effort az `agents` bejegyzésben található:
 }
 ```
 
-A modell, a szerepkör és a négy támogatott effort a Bridge dashboardon
+A modell, a szerepkör és a modellenként támogatott effort a Bridge dashboardon
 szerkeszthető. A dashboard csak az `allowedModels` és az élő App Server
 `model/list` metszetét kínálja fel. A szerver mentés előtt ismét validál, ezért
 tetszőleges kliensérték nem kerülhet a konfigurációba.
@@ -58,18 +58,14 @@ Az API minden beállítási végpontja ugyanazt a szigorú admin bearer tokent
 követeli, mint a dashboard. Mentéshez és visszaállításhoz `confirm: true`,
 valamint egy nem üres módosítónév szükséges.
 
-## 0.3.2 production canary
-
-A 0.3.2 kiadási canary 2026-08-04-én PASS eredménnyel lezárult. Az alábbi
-eljárás új telepítés vagy lényeges környezetváltozás ellenőrzésére marad a
-repositoryban.
+## 0.3.3 production canary
 
 Az aktivált service végső WSL-kapuja külön eszközzel fut. A parancs kizárólag
 Node 22 alatt, nem root felhasználóként működik, és megköveteli:
 
-- az aktív `marveen-codex-bridge.service` 0.3.2 verziót;
+- az aktív `marveen-codex-bridge.service` 0.3.3 verziót;
 - az inaktív legacy `bela-codex-bridge.service` unitot;
-- a telepített Marveen pontosan `1.28.2` verzióját;
+- a telepített Marveen pontosan `1.34.1` verzióját;
 - privát, nem symlink admin-tokeneket és Bridge-konfigurációt;
 - az engedélyezett Federationt és a `codex` peert;
 - Terra kiinduló modellt és az élő modelllistában elérhető Sol modellt.
@@ -78,14 +74,14 @@ Read-only preflight:
 
 ```bash
 "$HOME/.nvm/versions/node/v22.23.1/bin/node" \
-  scripts/production-canary-0.3.2.mjs
+  scripts/production-canary-0.3.3.mjs
 ```
 
 Módosító végső kapu:
 
 ```bash
 "$HOME/.nvm/versions/node/v22.23.1/bin/node" \
-  scripts/production-canary-0.3.2.mjs --execute
+  scripts/production-canary-0.3.3.mjs --execute
 ```
 
 A módosító kapu Terra → Sol → Terra sorrendben fut, minden váltás után
@@ -136,15 +132,3 @@ service-állapotot.
 4. A konfigurációt, adatbázist és release-eket csak külön mentés után töröld.
 
 A legacy adapter karanténját és a Phase 0 mentést ne töröld automatikusan.
-
-## Lezáráskori helyreállítási pont
-
-A bizonyított production cutover mentése:
-
-```text
-~/.local/state/marveen-codex-bridge/update-backups/0.3.2-20260804T073940Z
-```
-
-Ezt a kiadás lezárása nem törli automatikusan. Csak külön, ellenőrzött
-karbantartás során távolítható el, miután a 0.3.2 hosszabb távú működése és egy
-másik, külső mentés megléte igazolt.

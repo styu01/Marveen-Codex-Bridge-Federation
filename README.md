@@ -1,6 +1,6 @@
-# Marveen Codex Bridge Federation 0.3.2
+# Marveen Codex Bridge Federation 0.3.5
 
-Önálló, frissítésálló Federation Bridge a Marveen és a valódi OpenAI
+Önálló, frissítésálló Federation Bridge a Marveen/Béla és a valódi OpenAI
 Codex CLI között. A Bridge a Marveenben egy föderált `programozo` agentet tesz
 elérhetővé, miközben a Codex futtatása, állapota, jóváhagyásai és artifactjai
 egy külön szolgáltatásban maradnak.
@@ -10,7 +10,7 @@ egy külön szolgáltatásban maradnak.
 > képet szerkezetileg és kriptográfiailag ellenőrzi, megváltoztathatatlan
 > artifactként tárolja, az eredményhez tartós receiptet kapcsol, és külön
 > hitelesített admin API-n teszi elérhetővé. A valódi GPT-image → validáció →
-> immutable artifact folyamat a 0.3.2 kiadási kapuban sikeresen lefutott.
+> immutable artifact folyamat a 0.3.1 kiadási kapuban sikeresen lefutott.
 
 ## Miért külön Bridge?
 
@@ -26,25 +26,16 @@ A cél nem egy Marveen-fork fenntartása. A Bridge:
 Ez csökkenti annak kockázatát, hogy egy Marveen-frissítés eltöri a Codex-
 integrációt, vagy egy Bridge-frissítés módosítja a Béla rendszer forrását.
 
-## Kiadási állapot
+## Kiadási állapot (2026-11-23)
 
-| Elem | Validált érték |
-|---|---|
-| Stabil production Bridge | `0.3.2` |
-| Marveen baseline | `1.28.2`, Federation v1 |
-| Node.js | `22.23.1` |
-| Codex CLI | `0.145.0` |
-| Codex modell | `gpt-5.6-terra` és `gpt-5.6-sol`, valós production PASS |
-| Képmodell | `gpt-image-2` |
-| Reasoning effort | `low`, `medium`, `high`, `xhigh` |
-| Federation mód | productionben validált `advisory` |
-| 0.3.2 automatizált teszt | `130/130 PASS`, skip/fail/cancel: `0` |
-| Élő production canary | 0.3.2: Terra → Sol → Terra és Béla → Codex → Béla PASS |
-
-A 0.3.2 production szolgáltatás a kiadás lezárásakor `ready` állapotú volt,
-`database: true` és `runtime: true` jelzéssel. A legacy Bridge leállítva, a
-Federation Bridge aktív maradt. A teljes automatizált kapu `130/130 PASS`, az
-éles read-only preflight és a Terra → Sol → Terra canary is PASS.
+**0.3.5 candidate**: 3 új modellel bővült az engedélyezett katalógus, a korábbi hat modell változatlanul megmarad.
+A három új modell `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`.
+A szükséges külön telepített CLI `0.171.0`; a régi `0.164.0` megmarad visszaállításhoz.
+A Codex turn és a worker lease egyaránt **45 perc**; a heartbeat legfeljebb 30 másodperces.
+A kiválasztott modell/effort **nem változik meg automatikusan**.
+A ténylegesen felajánlott modellek a `model/list` elérhetőségtől függenek.
+Éles telepítéshez lásd: [TELEPITES-0.3.5-WSL.md](TELEPITES-0.3.5-WSL.md).
+A teljes automatikus teszt és WSL-alapú élő modellfuttatás a candidate elfogadásának feltétele.
 
 ## Fő képességek
 
@@ -107,11 +98,11 @@ sandboxát, hanem azzal együtt működik.
 
 ### Modell-, szerepkör- és effort-kezelés
 
-A 0.3.2-ben az admin dashboardon módosítható az egyetlen `programozo` agent:
+A 0.3.3-ben az admin dashboardon módosítható az egyetlen `programozo` agent:
 
 - teljes `developerInstructions` szerepköre;
-- Codex modellje: `gpt-5.6-terra` vagy `gpt-5.6-sol`;
-- reasoning effortja: `low`, `medium`, `high` vagy `xhigh`.
+- Codex modellje: mind a hat megengedett modell, amennyiben a Codex `model/list` elérhetőnek jelzi;
+- reasoning effortja: a modell által támogatott érték, például Sol 6.1 esetén `medium` vagy `high`.
 
 A dashboardon megjelenő modelllista nem statikus klienslista. A szerver az
 explicit `codex.allowedModels` engedélylista és az élő Codex App Server
@@ -128,7 +119,7 @@ A beállításváltás védelmei:
 - üres vagy hibás szerepkör elutasítása;
 - allowlisten kívüli vagy a Codex-fiókban nem elérhető modell elutasítása még
   backup, fájlírás és runtime-leállítás előtt;
-- kizárólag a négy támogatott effort fogadható el;
+- kizárólag a kiválasztott modellhez támogatott effort fogadható el;
 - kötelező vizuális megerősítés;
 - kötelező admin bearer token;
 - aktív run vagy függő approval alatt a módosítás tiltott;
@@ -178,7 +169,7 @@ cat "$HOME/.config/marveen-codex-bridge/admin.token"
 
 | Komponens | Felelősség |
 |---|---|
-| Marveen | főagent, delegálás, Federation peer-konfiguráció |
+| Marveen/Béla | főagent, delegálás, Federation peer-konfiguráció |
 | Federation HTTP | manifest és hitelesített inbox szerződés |
 | Bridge service | routing, állapotgépek, API, dashboard, worker orchestration |
 | Codex App Server | modellthread, turnök, toolok és approval kérések |
@@ -189,7 +180,7 @@ cat "$HOME/.config/marveen-codex-bridge/admin.token"
 A Marveenből érkező feladat útja:
 
 ```text
-Marveen
+Marveen/Béla
   → POST /api/federation/inbox
   → durable Bridge inbox
   → Codex programozo run
@@ -233,10 +224,10 @@ A Bridge a hálózati vagy processzhibát nem azonosítja sikerrel:
 - Linux vagy WSL2;
 - működő systemd user service;
 - **pontosan Node.js 22** a Bridge futtatásához;
-- Codex CLI `0.145.0`;
+- Codex CLI `0.164.0`;
 - aktív ChatGPT/Codex bejelentkezés;
 - Marveen Federation v1;
-- validált production baseline esetén Marveen `1.28.2`;
+- validált production baseline esetén Marveen `1.25.1`;
 - a natív `better-sqlite3` modulnak ugyanahhoz a Node 22 ABI-hoz kell készülnie.
 
 A Marveen és a Bridge használhat eltérő Node-verziót, de a Bridge systemd
@@ -245,9 +236,9 @@ unitja mindig a telepítéskor megadott Node 22 binárisra van rögzítve.
 ## Csomag ellenőrzése
 
 ```bash
-sha256sum -c Marveen-Codex-Bridge-v0.3.2.tar.gz.sha256
-tar -xzf Marveen-Codex-Bridge-v0.3.2.tar.gz
-cd marveen-codex-bridge-0.3.2
+sha256sum -c Marveen-Codex-Bridge-v0.3.3.tar.gz.sha256
+tar -xzf Marveen-Codex-Bridge-v0.3.3.tar.gz
+cd marveen-codex-bridge-0.3.3
 ```
 
 Forrásellenőrzés:
@@ -265,7 +256,7 @@ Teljes WSL-verifikáció:
 ./scripts/verify-phase7.sh \
   --node-bin "$HOME/.nvm/versions/node/v22.23.1/bin/node" \
   --codex-bin "$HOME/.local/bin/codex" \
-  --clean-marveen-root "$HOME/bela-codex-preflight/marveen-upgrade-v1.28.2"
+  --clean-marveen-root "$HOME/bela-codex-preflight/marveen-upgrade-v1.25.1"
 ```
 
 A teljes kiadási kapu a mock teszteken túl valódi Codex-, approval-,
@@ -353,7 +344,7 @@ Elvárt válasz:
 ```json
 {
   "status": "ready",
-  "bridgeVersion": "0.3.2",
+  "bridgeVersion": "0.3.3",
   "database": true,
   "runtime": true
 }
@@ -380,37 +371,35 @@ release-könyvtárra mutathatnak. Aktiválási hiba esetén az installer
 Marveen-frissítés előtt külön Federation contract teszt kötelező. Az, hogy a
 Bridge ready, önmagában nem bizonyítja egy új Marveen-verzió kompatibilitását.
 
-### 0.3.2 WSL production canary újraellenőrzése
+### 0.3.3 WSL production canary
 
-Az éles kiadási kapu 2026-08-04-én sikeresen lefutott. Újratelepítés vagy
-környezetváltozás után először a csak olvasási preflight futtatandó:
+Az aktivált `0.3.3` service és a telepített Marveen `1.34.1` végső kapuja
+alapértelmezésben csak olvasási preflightot végez:
 
 ```bash
 "$HOME/.nvm/versions/node/v22.23.1/bin/node" \
-  scripts/production-canary-0.3.2.mjs
+  scripts/production-canary-0.3.3.mjs
 ```
 
 Csak sikeres preflight után futtatható a módosító kapu:
 
 ```bash
 "$HOME/.nvm/versions/node/v22.23.1/bin/node" \
-  scripts/production-canary-0.3.2.mjs --execute
+  scripts/production-canary-0.3.3.mjs --execute
 ```
 
 A canary Terra → Sol → Terra váltást, két readiness-ellenőrzést, backupot,
 auditot, mindkét modellel pontosan-egyszeri Marveen Federation választ és egy
 allowlisten kívüli modell állapotváltozás nélküli elutasítását követeli. Hiba
 esetén megpróbálja visszaállítani a kiinduló Terra modellt. Nem tartalmaz
-production hibainjektálást és nem módosítja a Marveen forrását. A lezárt
-kiadás production markerei és az ellenőrzési bizonyítékok a
-[TEST-RESULTS.md](TEST-RESULTS.md) fájlban találhatók.
+production hibainjektálást és nem módosítja a Marveen forrását.
 
 Részletes útmutató:
 [Telepítés, frissítés, rollback és eltávolítás](docs/operations.md).
 
 ## Tudatos korlátok
 
-- A 0.3.2 egyetlen konfigurált Codex-agentet kezel: `programozo`.
+- A 0.3.3 egyetlen konfigurált Codex-agentet kezel: `programozo`.
 - Az agent megjelenített neve még nem szerkeszthető a dashboardon.
 - Több föderált Codex-agent kezelése későbbi verzió feladata.
 - Képartifactként ebben a verzióban csak PNG regisztrálható.
@@ -431,8 +420,14 @@ Részletes útmutató:
 - [Üzemeltetés és rollback](docs/operations.md)
 - [Aktuális verifikációs kapu](docs/verification.md)
 - [Kiadási teszteredmények](TEST-RESULTS.md)
-- [Változásnapló](CHANGELOG.md)
 
 ## Licenc
 
 [MIT License](LICENSE)
+
+## 0.3.4 stabilitási candidate (2026-11-03)
+
+A 0.3.3 kiadásban megerősített `lease_lost`/Node összeomlás hibáinak javítása, 30 perces
+lease és tulajdonoshoz kötött, periodikus megújítás. Új, szigorú telepítő és rollback.
+Részletek, korlátok és WSL útmutató: [RELEASE-0.3.4.md](RELEASE-0.3.4.md).
+Ez **nem** automatikus éles frissítés, amíg a teljes 150 teszt és a valós canary nem sikeres.

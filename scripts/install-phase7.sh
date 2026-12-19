@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.3.2"
+VERSION="0.3.5"
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 NODE_BIN=""
 CODEX_BIN=""
@@ -49,8 +49,8 @@ NODE_REAL="$(readlink -f -- "${NODE_BIN}")"
 CODEX_REAL="$(readlink -f -- "${CODEX_BIN}")"
 [[ "$("${NODE_REAL}" --version)" == v22.* ]] \
   || { echo "Node 22 is required" >&2; exit 1; }
-"${CODEX_REAL}" --version | grep -q '0\.145\.0' \
-  || { echo "Codex CLI 0.145.0 is required" >&2; exit 1; }
+"${CODEX_REAL}" --version | grep -q '0\.171\.0' \
+  || { echo "Codex CLI 0.171.0 is required" >&2; exit 1; }
 "${CODEX_REAL}" login status 2>&1 | grep -q '^Logged in using' \
   || { echo "Codex ChatGPT login is required" >&2; exit 1; }
 
@@ -148,6 +148,29 @@ else
   STAGE=""
 fi
 
+# Re-check immediately before any existing production config/unit mutation:
+# the external preflight may have completed before a new Codex task arrived.
+if [[ "${ACTIVATE}" -eq 1 && -L "${CURRENT_LINK}" && -f "${CONFIG_PATH}" ]]; then
+  python3 - "${CONFIG_PATH}" <<'PYIDLE'
+import json, sqlite3, sys
+from pathlib import Path
+from urllib.parse import quote
+p=Path(json.loads(Path(sys.argv[1]).read_text())['storage']['database'])
+con=sqlite3.connect('file:'+quote(str(p),safe='/')+'?mode=ro', uri=True, timeout=5)
+try:
+    for table,condition in [
+        ('codex_runtime_runs', "state IN ('starting','running')"),
+        ('codex_approvals', "state='pending'"),
+        ('federation_inbox', "state='dispatched'"),
+        ('federation_outbox', "state='leased'")]:
+        if con.execute(f'SELECT COUNT(*) FROM {table} WHERE {condition}').fetchone()[0]:
+            raise SystemExit('FAIL: live Codex/Federation work appeared during verification; abort cutover')
+    print('PASS: rechecked idle state immediately before activation')
+finally:
+    con.close()
+PYIDLE
+fi
+
 if [[ -n "${CONFIG_SOURCE}" ]]; then
   [[ -f "${CONFIG_SOURCE}" && ! -L "${CONFIG_SOURCE}" ]] \
     || { echo "Config source must be a regular non-symlink file" >&2; exit 1; }
@@ -175,9 +198,9 @@ elif [[ ! -f "${CONFIG_PATH}" ]]; then
   "storage": {"database": "${DATABASE_PATH}"},
   "codex": {
     "binary": "${CODEX_REAL}",
-    "expectedVersion": "0.145.0",
+    "expectedVersion": "0.171.0",
     "runtimeRoot": "${RUNTIME_ROOT}",
-    "allowedModels": ["gpt-5.6-terra", "gpt-5.6-sol"],
+    "allowedModels": ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"],
     "imageGenerationRequired": true,
     "imageModel": "gpt-image-2"
   },
@@ -228,7 +251,7 @@ const config = JSON.parse(readFileSync(configPath, 'utf8'))
 const agent = config.agents?.find((entry) => entry?.id === 'programozo')
 if (agent && (!agent.developerInstructions || agent.developerInstructions.trim() === '')) {
   agent.developerInstructions = readFileSync(instructionsPath, 'utf8')
-  const temporary = `${configPath}.0.3.2.tmp`
+  const temporary = `${configPath}.0.3.5.tmp`
   writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 })
   chmodSync(temporary, 0o600)
   renameSync(temporary, configPath)

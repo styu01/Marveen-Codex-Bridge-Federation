@@ -29,11 +29,11 @@ function settingsFrom(body) {
 function assertReady(body) {
   if (
     body?.status !== 'ready'
-    || body?.bridgeVersion !== '0.3.2'
+    || body?.bridgeVersion !== '0.3.5'
     || body?.database !== true
     || body?.runtime !== true
   ) {
-    throw fail('bridge_not_ready', 'Bridge 0.3.2 is not fully ready')
+    throw fail('bridge_not_ready', 'Bridge 0.3.5 is not fully ready')
   }
 }
 
@@ -216,7 +216,7 @@ export async function runProductionCanary({
       throw fail('sol_backup_missing', 'Terra -> Sol did not create exactly one backup')
     }
 
-    const solMarker = `FEDERATION_V032_SOL_${markerTimestamp}_OK`
+    const solMarker = `FEDERATION_V033_SOL_${markerTimestamp}_OK`
     const sol = await runFederationCanary({
       request: marveenRequest,
       mainAgentId,
@@ -234,7 +234,7 @@ export async function runProductionCanary({
       throw fail('terra_backup_missing', 'Sol -> Terra did not create exactly one backup')
     }
 
-    const terraMarker = `FEDERATION_V032_TERRA_${markerTimestamp}_OK`
+    const terraMarker = `FEDERATION_V033_TERRA_${markerTimestamp}_OK`
     const terra = await runFederationCanary({
       request: marveenRequest,
       mainAgentId,

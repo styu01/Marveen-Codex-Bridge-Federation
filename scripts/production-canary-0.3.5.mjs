@@ -28,14 +28,14 @@ const options = {
   marveenOrigin: 'http://127.0.0.1:3420',
   marveenTokenFile: join(home, 'marveen/store/.dashboard-token'),
   marveenRoot: join(home, 'marveen'),
-  expectedMarveenVersion: '1.28.2',
+  expectedMarveenVersion: '1.34.1',
   mainAgentId: 'bela',
   peerId: 'codex',
   remoteAgentId: 'programozo',
 }
 
 function usage() {
-  console.log(`Usage: production-canary-0.3.2.mjs [options]
+  console.log(`Usage: production-canary-0.3.5.mjs [options]
 
 Default mode is read-only preflight. Mutating Terra -> Sol -> Terra and
 Federation canaries require --execute.
@@ -117,7 +117,7 @@ async function main() {
   }
   requireService('marveen-codex-bridge.service', true)
   requireService('bela-codex-bridge.service', false)
-  if (installedVersion() !== '0.3.2') throw new Error('Active Bridge must be version 0.3.2')
+  if (installedVersion() !== '0.3.5') throw new Error('Active Bridge must be version 0.3.5')
   if (marveenVersion() !== options.expectedMarveenVersion) {
     throw new Error(`Marveen must be version ${options.expectedMarveenVersion}`)
   }
@@ -138,7 +138,7 @@ async function main() {
     peerId: options.peerId,
   })
   if (!options.execute) {
-    console.log('RESULT: 0.3.2 PRODUCTION CANARY READ-ONLY PREFLIGHT PASS')
+    console.log('RESULT: 0.3.5 PRODUCTION CANARY READ-ONLY PREFLIGHT PASS')
     return
   }
   const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
@@ -150,14 +150,14 @@ async function main() {
       configPath: options.bridgeConfig,
       historyPath: options.historyPath,
     }),
-    actor: `v032-canary-${stamp}`,
+    actor: `v033-canary-${stamp}`,
     markerTimestamp: stamp,
     mainAgentId: options.mainAgentId,
     peerId: options.peerId,
     remoteAgentId: options.remoteAgentId,
   })
   console.log(JSON.stringify(result))
-  console.log('RESULT: 0.3.2 WSL SYSTEMD MODEL SELECTION AND MARVEEN 1.28.2 CANARY PASS')
+  console.log('RESULT: 0.3.5 WSL SYSTEMD MODEL SELECTION AND MARVEEN 1.34.1 CANARY PASS')
 }
 
 const invoked = process.argv[1]

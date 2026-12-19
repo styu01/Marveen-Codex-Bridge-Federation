@@ -1,5 +1,28 @@
 # Változásnapló
 
+## 0.3.5 – 2026-11
+
+Új GPT-6 modellek az engedélyezési listában (`gpt-6.1-terra`, `gpt-6.2-sol`,
+`gpt-6.2-astra`), Codex CLI `0.171.0` célplatform, modell- és effort-szabályok
+a `src/model-policy.mjs` fájlban. A meglévő aktív modell nem változik
+automatikusan. Részletek: `RELEASE-0.3.5.md`, `TELEPITES-0.3.5-WSL.md`.
+
+## 0.3.4.1 – 2026-11
+
+A Codex-turn időkorlátja és a runtime bérlet 45 percre (2 700 000 ms) emelve,
+migrációs szkripttel. Részletek: `RELEASE-0.3.4.1.md`.
+
+## 0.3.4 – 2026-11-03
+
+Stabilitási kiadás: inbox-bérlet heartbeat-tel, `lease_lost` kezelés,
+`turn/interrupt` időkeret végén, graceful stop, egyedi worker azonosító.
+Részletek: `RELEASE-0.3.4.md`.
+
+## 0.3.3
+
+Modellválasztó bővítése új GPT-6 modellekkel. Részletek:
+`MODEL-UPGRADE-0.3.3.md`.
+
 ## 0.3.2 – 2026-08-04
 
 Stabil production kiadás Marveen `1.28.2`, Node.js `22.23.1` és Codex CLI

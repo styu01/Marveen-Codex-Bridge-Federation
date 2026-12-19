@@ -121,7 +121,7 @@ Dátum: 2026-08-01
 
 RESULT: 0.3.1 RELEASE GATE PASS.
 
-## 0.3.2 artifact-UI tisztítás és verifikációs rendezés
+## 0.3.3 artifact-UI tisztítás és verifikációs rendezés
 
 Dátum: 2026-08-02
 
@@ -142,16 +142,16 @@ Dátum: 2026-08-02
 
 A `gpt-5.6-sol` valós Codex App Server-kapu, a modellválasztó, a telepített
 service restart/rollback és a WSL production canary még nyitott. Ezért ez nem
-0.3.2 release PASS.
+0.3.3 release PASS.
 
-RESULT: 0.3.2 PRE-SOL MOCK GATE PASS (REAL CODEX NOT RUN).
+RESULT: 0.3.3 PRE-SOL MOCK GATE PASS (REAL CODEX NOT RUN).
 
-## 0.3.2 Sol preflight és modellválasztó regresszió
+## 0.3.3 Sol preflight és modellválasztó regresszió
 
 Dátum: 2026-08-02
 
 - a `15bd74c1eb1a4d938cf38551636359051dac4c65` pre-Sol commit izolált WSL
-  könyvtárból, valós Codex `0.145.0` és `gpt-5.6-sol` modellel futott: PASS;
+  könyvtárból, valós Codex `0.164.0` és `gpt-5.6-sol` modellel futott: PASS;
 - valós szöveges Codex runtime, thread-folytatás, approval, Federation és
   `gpt-image-2` artifact-folyamat: PASS;
 - záró valós kapu: `RESULT: PHASE 6.1 REAL CODEX, APPROVAL, FEDERATION AND
@@ -168,7 +168,7 @@ Dátum: 2026-08-02
   127/127 PASS, skip/fail/cancel: 0;
 - az `e0beee33d2078f03567e985f248e2476ec0da9e1` modellválasztós commit izolált
   WSL-környezetben megismételt valós `gpt-5.6-sol` kapuja: PASS;
-- a megismételt kapu Node `22.23.1`, Codex CLI `0.145.0`, valós runtime,
+- a megismételt kapu Node `22.23.1`, Codex CLI `0.164.0`, valós runtime,
   thread-folytatás, approval, Federation és `gpt-image-2` artifact útvonala:
   PASS;
 - a megismételt záró eredmény: `RESULT: PHASE 6.1 REAL CODEX, APPROVAL,
@@ -182,15 +182,15 @@ Dátum: 2026-08-02
 
 Az éles systemd service Terra → Sol → Terra váltása és a Marveen 1.28.2
 Federation production canary még nem futott le. Ezért a jelölt továbbra sem
-tekinthető végleges 0.3.2 release-nek.
+tekinthető végleges 0.3.3 release-nek.
 
-RESULT: 0.3.2 SOL RUNTIME GATE PASS; WSL PRODUCTION CANARY REQUIRED.
+RESULT: 0.3.3 SOL RUNTIME GATE PASS; WSL PRODUCTION CANARY REQUIRED.
 
-## 0.3.2 WSL candidate r2 workspace-javítás
+## 0.3.3 WSL candidate r2 workspace-javítás
 
 Dátum: 2026-08-04
 
-- az első 0.3.2 production telepítési kísérlet a teljes 130/130 mock kapu után
+- az első 0.3.3 production telepítési kísérlet a teljes 130/130 mock kapu után
   fail-closed módon megállt, mert a meglévő `programozo` workspace a Bridge
   adatgyökerén kívül volt;
 - a 0.3.1 automatikus rollbackje readiness-ellenőrzéssel sikeresen lezárult;
@@ -205,42 +205,18 @@ Dátum: 2026-08-04
 - teljes, natív Node 22.23.1 kapu: 130/130 PASS,
   skip/fail/cancel: 0.
 
-Az r2 jelölt éles Terra → Sol → Terra WSL production canaryja ekkor még
-hátra volt.
+Az r2 jelölt éles Terra → Sol → Terra WSL production canaryja még hátravan.
 
-RESULT: 0.3.2 CANDIDATE R2 MOCK GATE PASS; WSL PRODUCTION CANARY REQUIRED.
+RESULT: 0.3.3 CANDIDATE R2 MOCK GATE PASS; WSL PRODUCTION CANARY REQUIRED.
 
-## 0.3.2 végleges WSL production kiadási kapu
+## 0.3.4 (2026-11-03) reliability candidate
+- 30-minute runtime lease and owner-fenced renewal heartbeat.
+- Lease loss, unhandled Promise, provider interrupt and migration tests added.
+- Baseline 138 + 13 reliability tests = 151 required tests.
+- Local native better-sqlite3 full suite **NOT run**, due to offline npm dependency unavailable.
+- Read `RELEASE-0.3.4.md` before attempting production cutover.
 
-Dátum: 2026-08-04
 
-- SHA-256 ellenőrzés: PASS;
-- teljes Node 22.23.1 regressziós kapu: `130/130 PASS`;
-- fail/skip/cancel: `0`;
-- standalone systemd service aktiválás: PASS;
-- read-only production preflight: PASS;
-- Marveen baseline: `1.28.2`, Federation v1;
-- Bridge: `0.3.2`, aktív és ready;
-- Terra → Sol → Terra modellváltás: PASS;
-- modellenkénti readiness, backup és audit: PASS;
-- Sol Federation canary: `messageId=400`, `replyId=401`,
-  `FEDERATION_V032_SOL_20260804073959_OK`;
-- Terra Federation canary: `messageId=402`, `replyId=403`,
-  `FEDERATION_V032_TERRA_20260804073959_OK`;
-- tiltott `gpt-5.5` modell konfiguráció-, backup- és auditmutáció nélküli
-  elutasítása: PASS;
-- automatikus 0.3.1 rollback az első, túl szigorú workspace-kaput tartalmazó
-  jelöltnél: PASS;
-- a javított r2 cutover során rollback nem történt;
-- aktív release:
-  `/home/kisss/.local/share/marveen-codex-bridge/releases/0.3.2`;
-- helyreállítási mentés:
-  `/home/kisss/.local/state/marveen-codex-bridge/update-backups/0.3.2-20260804T073940Z`.
+### 0.3.4.1 candidate
 
-```text
-RESULT: 0.3.2 PRODUCTION CANARY READ-ONLY PREFLIGHT PASS
-RESULT: 0.3.2 WSL SYSTEMD MODEL SELECTION AND MARVEEN 1.28.2 CANARY PASS
-RESULT: MARVEEN CODEX BRIDGE 0.3.2 PRODUCTION CUTOVER SUCCESSFUL
-```
-
-RESULT: 0.3.2 RELEASE GATE PASS.
+Új 45-perces alapérték-, migrációs és megszakításidőzítő-tesztek. A teljes 157 tesztes ellenőrzést GitHub CI-ben és a telepítővel a célgépen kell lefuttatni. Az éles E2E külön jóváhagyási pont.

@@ -1,0 +1,17 @@
+Marveen Codex Bridge
+Copyright 2026 the Marveen Codex Bridge contributors
+
+This project is distributed under the Apache License, Version 2.0
+(see LICENSE).
+
+Third-party components and materials retain their own licenses:
+- Marveen (https://github.com/Szotasz/marveen), MIT License,
+  Copyright (c) 2026 Szotasz. Historic adapter patches in previous
+  repository revisions contain Marveen-derived MIT-licensed excerpts.
+- OpenAI Codex CLI (https://github.com/openai/codex), Apache-2.0.
+  Used as a separately installed executable, not bundled here.
+- better-sqlite3 (https://github.com/WiseLibs/better-sqlite3), MIT.
+  Installed at deployment time with npm ci, not bundled in the archive.
+
+The authors of this Bridge do not claim ownership of these third-party
+components. The corresponding upstream LICENSE files apply.

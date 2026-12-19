@@ -430,10 +430,37 @@ export class FederationDurabilityStore {
     })
   }
 
+  // Renew only the lease currently owned by this exact worker. Never resurrect
+  // an expired or reclaimed inbox; expiry is a strict ownership boundary.
+  renewClaimedInbox({ inboxId, workerId, leaseMs }) {
+    requiredString(workerId, 'workerId')
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) {
+      throw new TypeError('leaseMs must be >= 1')
+    }
+    const timestamp = nowInteger(this.clock)
+    return this.transaction(() => {
+      const changed = this.db.prepare(`
+        UPDATE federation_inbox
+        SET lease_expires_at_ms = CASE
+              WHEN lease_expires_at_ms > ? THEN lease_expires_at_ms
+              ELSE ? END,
+            updated_at_ms = ?
+        WHERE inbox_id = ? AND state = 'dispatched'
+          AND lease_owner = ? AND lease_expires_at_ms > ?
+      `).run(timestamp + leaseMs, timestamp + leaseMs, timestamp,
+        inboxId, workerId, timestamp).changes
+      if (changed !== 1) {
+        throw new DurabilityError('lease_lost', `Worker '${workerId}' does not own the inbox lease`)
+      }
+      return this.getInbox(inboxId)
+    })
+  }
+
   failClaimedInbox({
     inboxId,
     workerId,
     errorCode = 'runtime_failed',
+    forceTerminal = false,
     maxAttempts = 3,
     initialDelayMs = 1_000,
     maxDelayMs = 60_000,
@@ -445,7 +472,7 @@ export class FederationDurabilityStore {
     const timestamp = nowInteger(this.clock)
     return this.transaction(() => {
       const row = this.requireInboxLease(inboxId, workerId, timestamp)
-      if (row.attempts >= maxAttempts) {
+      if (forceTerminal || row.attempts >= maxAttempts) {
         this.db.prepare(`
           UPDATE federation_inbox
           SET state = 'failed', lease_owner = NULL, lease_expires_at_ms = NULL,

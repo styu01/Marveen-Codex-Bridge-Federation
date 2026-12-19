@@ -549,17 +549,21 @@ export class CodexAppServerRuntime {
       }
       active.turnId = turnId
       this.state.setTurnId(idempotencyKey, turnId)
+      // Start the actual turn clock only AFTER turn/start has returned an id;
+      // this also prevents a rejected, not-yet-awaited completion Promise.
+      this.startTurnDeadline(active)
       const completed = await active.completion
       const status = completed.status
       const finalResponse = active.finalTexts.join('\n').trim()
       if (status !== 'completed') {
+        const failureCode = active.timedOut ? 'turn_timeout' : 'provider_turn_failed'
         this.state.failAfterSubmission(
           idempotencyKey,
-          'provider_turn_failed',
+          failureCode,
           `Codex turn completed with status '${status ?? 'unknown'}'`,
         )
         throw errorWithCode(
-          'provider_turn_failed',
+          failureCode,
           `Codex turn completed with status '${status ?? 'unknown'}'`,
         )
       }
@@ -614,6 +618,7 @@ export class CodexAppServerRuntime {
     } finally {
       if (active) {
         clearTimeout(active.timer)
+        clearTimeout(active.interruptGraceTimer)
         if (this.activeByThread.get(active.threadId) === active) {
           this.activeByThread.delete(active.threadId)
         }
@@ -697,21 +702,73 @@ export class CodexAppServerRuntime {
       resolveCompletion = resolve
       rejectCompletion = reject
     })
-    const timer = setTimeout(() => {
-      rejectCompletion(errorWithCode('turn_timeout', 'Codex turn timed out'))
-    }, this.config.codex.turnTimeoutMs)
-    timer.unref()
-    return {
+    // The provider may exit before turn/start returns. Keep its early rejection
+    // observed even if run() never reaches the completion await.
+    void completion.catch(() => {})
+    const active = {
       runId,
       agentId,
       threadId,
       turnId: null,
       finalTexts: [],
       completion,
-      resolve: resolveCompletion,
-      reject: rejectCompletion,
-      timer,
+      done: false,
+      timedOut: false,
+      timer: null,
+      interruptGraceTimer: null,
+      resolve: (value) => {
+        if (active.done) return
+        active.done = true
+        clearTimeout(active.timer)
+        clearTimeout(active.interruptGraceTimer)
+        resolveCompletion(value)
+      },
+      reject: (error) => {
+        if (active.done) return
+        active.done = true
+        clearTimeout(active.timer)
+        clearTimeout(active.interruptGraceTimer)
+        rejectCompletion(error)
+      },
     }
+    return active
+  }
+
+  startTurnDeadline(active) {
+    if (active.done) return
+    active.timer = setTimeout(() => {
+      if (active.done) return
+      active.timedOut = true
+      // An RPC acknowledgement is not proof that the turn has stopped.
+      // Remain busy until a turn/completed event confirms termination.
+      void Promise.resolve().then(() => this.client.request('turn/interrupt', {
+        threadId: active.threadId,
+        turnId: active.turnId,
+      }, 10_000)).then(() => {
+        if (active.done) return
+        this.onEvent('turn_interrupt_requested', { runId: active.runId })
+        active.interruptGraceTimer = setTimeout(() => {
+          if (active.done) return
+          // No confirmed terminal notification: prevent further submissions
+          // until an operator resolves/restarts the broken provider session.
+          this.compatible = false
+          this.onEvent('turn_interrupt_unconfirmed', { runId: active.runId })
+          active.reject(errorWithCode(
+            'turn_interrupt_unconfirmed',
+            'Codex did not confirm interruption; no new work is permitted',
+          ))
+        }, 15_000)
+      }).catch((error) => {
+        if (active.done) return
+        this.compatible = false
+        this.onEvent('turn_interrupt_failed', { runId: active.runId, code: error?.code ?? 'rpc_failed' })
+        active.reject(errorWithCode(
+          'turn_interrupt_unconfirmed',
+          'Codex interruption request failed; no new work is permitted',
+          error,
+        ))
+      })
+    }, this.config.codex.turnTimeoutMs)
   }
 
   handleNotification(notification) {

@@ -7,6 +7,7 @@ import {
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { isValidSegment } from './federation-contract.mjs'
 import { requiredPeerConfiguration } from './peer-config.mjs'
+import { BRIDGE_ALLOWED_MODELS, isValidModelEffort } from './model-policy.mjs'
 
 const MAX_CONFIG_BYTES = 128 * 1024
 const MIN_TOKEN_LENGTH = 32
@@ -14,7 +15,7 @@ const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1'])
 const SANDBOX_MODES = new Set(['read-only', 'workspace-write'])
 const APPROVAL_POLICIES = new Set(['never', 'manual'])
 const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
-const DEFAULT_ALLOWED_MODELS = Object.freeze(['gpt-5.6-terra', 'gpt-5.6-sol'])
+const DEFAULT_ALLOWED_MODELS = BRIDGE_ALLOWED_MODELS
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
 
 function privateRegularFile(path, label) {
@@ -181,8 +182,11 @@ export function loadServiceConfig(path) {
       throw new Error(`agent '${agent.id}' approvalPolicy is invalid`)
     }
     const reasoningEffort = agent.reasoningEffort ?? 'high'
-    if (!REASONING_EFFORTS.has(reasoningEffort)) {
+    if (!REASONING_EFFORTS.has(reasoningEffort) && reasoningEffort !== 'none') {
       throw new Error(`agent '${agent.id}' reasoningEffort is invalid`)
+    }
+    if (!isValidModelEffort(agent.model, reasoningEffort, { existingConfig: true })) {
+      throw new Error(`agent '${agent.id}' reasoningEffort is unsupported for model '${agent.model}'`)
     }
     if (
       agent.developerInstructions !== undefined
@@ -287,7 +291,7 @@ export function loadServiceConfig(path) {
       ),
       turnTimeoutMs: integer(
         input.codex.turnTimeoutMs,
-        900_000,
+        2_700_000,
         { min: 10_000, max: 3_600_000 },
         'codex.turnTimeoutMs',
       ),
@@ -333,7 +337,7 @@ export function loadServiceConfig(path) {
       ),
       runtimeLeaseMs: integer(
         input.workers?.runtimeLeaseMs,
-        120_000,
+        2_700_000,
         { min: 1_000, max: 3_600_000 },
         'workers.runtimeLeaseMs',
       ),

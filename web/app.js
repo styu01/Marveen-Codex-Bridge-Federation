@@ -69,9 +69,20 @@ function renderSettings(settings) {
     .map((model) => `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`)
     .join('')
   byId('settings-model').value = settings.model
-  byId('settings-effort').value = settings.reasoningEffort
+  renderEfforts(settings.model, settings.reasoningEffort)
   byId('settings-role').value = settings.developerInstructions
   byId('restore-settings').disabled = !settings.canRestore
+}
+
+function renderEfforts(model, preferred) {
+  const effortControl = byId('settings-effort')
+  const allowed = state.settings?.effortsByModel?.[model] ?? ['low', 'medium', 'high', 'xhigh']
+  const current = preferred ?? effortControl.value
+  effortControl.innerHTML = allowed.map((effort) =>
+    `<option value="${escapeHtml(effort)}">${escapeHtml(effort)}</option>`).join('')
+  // Preserve the current selection when legal; otherwise prefer medium.
+  effortControl.value = allowed.includes(current) ? current
+    : (allowed.includes('medium') ? 'medium' : allowed[0])
 }
 
 function renderSettingsAudit(records) {
@@ -202,3 +213,5 @@ byId('agent-settings-form').addEventListener('submit', (event) => void saveSetti
 byId('restore-settings').addEventListener('click', () => void restoreSettings())
 
 if (state.token) refresh().catch(() => setConnected(false))
+
+byId('settings-model').addEventListener('change', () => renderEfforts(byId('settings-model').value, 'medium'))

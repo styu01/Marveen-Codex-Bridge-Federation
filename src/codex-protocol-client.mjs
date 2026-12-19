@@ -100,7 +100,15 @@ export class CodexProtocolClient extends EventEmitter {
       }
     })
     const stdout = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
-    stdout.on('line', (line) => void this.handleLine(line))
+    stdout.on('line', (line) => {
+      void this.handleLine(line).catch((error) => {
+        // Never allow an async JSON-RPC response write to crash Node 22.
+        this.emit('protocol-error', {
+          code: 'protocol_line_handler_failed',
+          message: sanitizeCodexStderr(error?.message ?? 'Unknown protocol error'),
+        })
+      })
+    })
     const stderr = readline.createInterface({ input: child.stderr, crlfDelay: Infinity })
     stderr.on('line', (line) => {
       const safeLine = sanitizeCodexStderr(line)
@@ -115,7 +123,7 @@ export class CodexProtocolClient extends EventEmitter {
         clientInfo: {
           name: 'marveen_codex_bridge_federation',
           title: 'Marveen Codex Bridge Federation',
-          version: '0.3.2',
+          version: '0.3.5',
         },
         capabilities: {
           experimentalApi: true,

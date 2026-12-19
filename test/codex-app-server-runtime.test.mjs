@@ -49,9 +49,9 @@ function setup(t, overrides = {}) {
     storage: { database },
     codex: {
       binary: fakeCodex,
-      expectedVersion: '0.145.0',
+      expectedVersion: '0.171.0',
       runtimeRoot,
-      allowedModels: ['gpt-5.6-terra', 'gpt-5.6-sol'],
+      allowedModels: ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"],
       startupTimeoutMs: 5_000,
       requestTimeoutMs: 5_000,
       turnTimeoutMs: 5_000,
@@ -92,7 +92,7 @@ test('real App Server protocol handshake and persistent idempotent run succeed',
   assert.equal(runtime.manifestAgents()[0].id, 'programozo')
   assert.equal(runtime.manifestAgents()[0].model, 'gpt-5.6-terra')
   assert.equal(runtime.manifestAgents()[0].reasoningEffort, 'high')
-  assert.deepEqual(runtime.selectableModels(), ['gpt-5.6-terra', 'gpt-5.6-sol'])
+  assert.deepEqual(runtime.selectableModels(), ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"])
   assert.equal(runtime.assertModelSelectable('gpt-5.6-sol'), 'gpt-5.6-sol')
   assert.throws(
     () => runtime.assertModelSelectable('gpt-5.5'),

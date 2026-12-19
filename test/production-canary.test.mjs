@@ -18,7 +18,7 @@ function fixture() {
   const bridgeRequest = async (path, options = {}) => {
     if (path === '/readyz') {
       return { status: 200, body: {
-        status: 'ready', bridgeVersion: '0.3.2', database: true, runtime: true,
+        status: 'ready', bridgeVersion: '0.3.5', database: true, runtime: true,
       } }
     }
     if (path === '/v1/dashboard/agent-settings' && (options.method ?? 'GET') === 'GET') {
@@ -72,15 +72,15 @@ test('production canary proves Terra, Sol, backups, audit and immutable rejectio
   const env = fixture()
   const result = await runProductionCanary({
     ...env,
-    actor: 'v032-canary-test',
+    actor: 'v033-canary-test',
     markerTimestamp: '20260802220000',
   })
   assert.equal(env.state.model, 'gpt-5.6-terra')
   assert.equal(env.state.backups.length, 2)
   assert.equal(env.state.audit.length, 2)
   assert.deepEqual(env.state.canaries, [
-    'FEDERATION_V032_SOL_20260802220000_OK',
-    'FEDERATION_V032_TERRA_20260802220000_OK',
+    'FEDERATION_V033_SOL_20260802220000_OK',
+    'FEDERATION_V033_TERRA_20260802220000_OK',
   ])
   assert.equal(result.backupCountAdded, 2)
   assert.equal(result.rejectedModel, 'gpt-5.5')
@@ -91,11 +91,11 @@ test('production canary restores Terra when the Sol Federation canary fails', as
   env.runFederationCanary = async () => { throw new Error('canary failed') }
   await assert.rejects(runProductionCanary({
     ...env,
-    actor: 'v032-canary-test',
+    actor: 'v033-canary-test',
     markerTimestamp: '20260802220000',
   }), /canary failed/)
   assert.equal(env.state.model, 'gpt-5.6-terra')
-  assert.equal(env.state.audit[0].actor, 'v032-canary-test-cleanup')
+  assert.equal(env.state.audit[0].actor, 'v033-canary-test-cleanup')
 })
 
 test('production canary preflight rejects disabled Federation', async () => {

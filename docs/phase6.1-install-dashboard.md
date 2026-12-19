@@ -53,7 +53,7 @@ Megjelenített adatok:
 - inbox/outbox hibaszámlálók;
 - agentbeállítások és tartalommentes auditnapló.
 
-Az artifact-lista és a képelőnézet a 0.3.2 termékdöntése alapján nem része a
+Az artifact-lista és a képelőnézet a 0.3.3 termékdöntése alapján nem része a
 dashboardnak. Az artifact admin API, a validáció és az immutable tárolás ettől
 független backend-szerződésként változatlanul megmarad.
 

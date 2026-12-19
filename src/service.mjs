@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { FederationDurabilityStore, DurabilityError } from './durability-store.mjs'
@@ -11,7 +11,7 @@ import { FederationInboxOrchestrator } from './inbox-orchestrator.mjs'
 import { FederationOutboxWorker } from './outbox-delivery.mjs'
 import { publicConfig } from './config.mjs'
 
-const BRIDGE_VERSION = '0.3.2'
+const BRIDGE_VERSION = '0.3.5'
 const DASHBOARD_FILES = new Map([
   ['/dashboard', ['text/html; charset=utf-8', readFileSync(new URL('../web/index.html', import.meta.url))]],
   ['/dashboard/', ['text/html; charset=utf-8', readFileSync(new URL('../web/index.html', import.meta.url))]],
@@ -134,13 +134,13 @@ export class FederationBridgeService {
       store: this.store,
       runtime,
       systemId: config.systemId,
-      workerId: `runtime-${process.pid}`,
+      workerId: `runtime-${process.pid}-${randomUUID()}`,
       leaseMs: config.workers.runtimeLeaseMs,
       maxAttempts: config.workers.runtimeMaxAttempts,
     })
     this.outboxWorker = new FederationOutboxWorker({
       store: this.store,
-      workerId: `delivery-${process.pid}`,
+      workerId: `delivery-${process.pid}-${randomUUID()}`,
       peerResolver: (peerId) => config.peers.find((peer) => peer.id === peerId),
       fetchImpl,
       timeoutMs: config.workers.deliveryTimeoutMs,
@@ -540,7 +540,12 @@ export class FederationBridgeService {
   scheduleTick() {
     const operation = this.tick()
     this.activeTicks.add(operation)
-    void operation.finally(() => this.activeTicks.delete(operation))
+    // finally() creates another rejected promise on failure. Use then() with
+    // BOTH branches so the cleanup promise never leaks an unhandled rejection.
+    void operation.then(
+      () => this.activeTicks.delete(operation),
+      () => this.activeTicks.delete(operation),
+    )
     return operation
   }
 

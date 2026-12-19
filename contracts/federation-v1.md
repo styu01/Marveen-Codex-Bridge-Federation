@@ -37,7 +37,7 @@ Kötelező válaszmezők:
 ```json
 {
   "system": "codex",
-  "marveenVersion": "bridge-0.3.2",
+  "marveenVersion": "bridge-0.3.3",
   "federationVersion": 1,
   "agents": [],
   "skills": []
