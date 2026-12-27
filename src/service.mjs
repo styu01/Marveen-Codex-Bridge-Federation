@@ -7,11 +7,11 @@ import {
   validateInbox,
   validateManifest,
 } from './federation-contract.mjs'
-import { FederationInboxOrchestrator } from './inbox-orchestrator.mjs'
+import { FederationInboxOrchestrator, completionReceiptId } from './inbox-orchestrator.mjs'
 import { FederationOutboxWorker } from './outbox-delivery.mjs'
 import { publicConfig } from './config.mjs'
 
-const BRIDGE_VERSION = '0.3.5'
+const BRIDGE_VERSION = '0.4.0'
 const DASHBOARD_FILES = new Map([
   ['/dashboard', ['text/html; charset=utf-8', readFileSync(new URL('../web/index.html', import.meta.url))]],
   ['/dashboard/', ['text/html; charset=utf-8', readFileSync(new URL('../web/index.html', import.meta.url))]],
@@ -78,16 +78,19 @@ function sendDashboard(response, contentType, body) {
   response.end(body)
 }
 
-async function readJson(request) {
+// Skill uploads (admin only) carry up to 512 KiB of files; JSON escaping can grow that, so they get 1 MiB.
+const SKILL_UPLOAD_MAX_BYTES = 1024 * 1024
+
+async function readJson(request, maxBytes = INBOX_MAX_BODY_BYTES) {
   const declared = Number.parseInt(request.headers['content-length'] ?? '', 10)
-  if (Number.isFinite(declared) && declared > INBOX_MAX_BODY_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     throw Object.assign(new Error('request body too large'), { status: 413 })
   }
   const chunks = []
   let size = 0
   for await (const chunk of request) {
     size += chunk.length
-    if (size > INBOX_MAX_BODY_BYTES) {
+    if (size > maxBytes) {
       throw Object.assign(new Error('request body too large'), { status: 413 })
     }
     chunks.push(chunk)
@@ -137,6 +140,11 @@ export class FederationBridgeService {
       workerId: `runtime-${process.pid}-${randomUUID()}`,
       leaseMs: config.workers.runtimeLeaseMs,
       maxAttempts: config.workers.runtimeMaxAttempts,
+      maxWaitMs: config.workers.runtimeMaxWaitMs,
+      maxConcurrentTurns: config.limits?.maxConcurrentTurns ?? 1,
+      pausedAgents: () => (this.config.agents ?? [])
+        .filter((agent) => agent.lifecycle === 'paused')
+        .map((agent) => agent.id),
     })
     this.outboxWorker = new FederationOutboxWorker({
       store: this.store,
@@ -173,7 +181,7 @@ export class FederationBridgeService {
       marveenVersion: `bridge-${BRIDGE_VERSION}`,
       federationVersion: 1,
       agents: this.runtime.manifestAgents(),
-      skills: [],
+      skills: typeof this.runtime.manifestSkills === 'function' ? this.runtime.manifestSkills() : [],
     }
     const verdict = validateManifest(manifest, this.config.systemId)
     if (!verdict.ok) throw new Error(`invalid local manifest: ${verdict.error}`)
@@ -243,6 +251,31 @@ export class FederationBridgeService {
           send(response, verdict.status, { error: verdict.error })
           return
         }
+        const recipient = this.config.agents.find((agent) => agent.id === verdict.value.to)
+        // with several peers, an agent takes work only from its own peer (security audit run-4)
+        if (recipient && typeof recipient.federationPeer === 'string' && recipient.federationPeer !== peer.id) {
+          send(response, 403, { error: 'agent_not_for_peer' })
+          return
+        }
+        if (recipient?.lifecycle === 'paused') {
+          send(response, 409, { error: 'agent_paused' })
+          return
+        }
+        // Only the configured senders may give this agent work, decided here, before any turn. A
+        // completion receipt bound to one of this agent's own delivered messages is an acknowledgement and passes.
+        const sender = String(verdict.value.from).toLowerCase()
+        // without a loaded allowedSenders (a configuration built in code), the owner on the agent's own peer
+        const allowed = recipient?.allowedSenders ?? [`${recipient?.federationPeer ?? peer.id}/bela`]
+        if (!allowed.includes(sender)) {
+          const receipt = completionReceiptId(verdict.value.content)
+          const bound = receipt !== null && this.store.isBoundReceiptForIntake({
+            peerId: peer.id, from: verdict.value.from, to: verdict.value.to, remoteId: receipt, systemId: this.config.systemId,
+          })
+          if (!bound) {
+            send(response, 403, { error: 'sender_not_allowed' })
+            return
+          }
+        }
         try {
           const accepted = this.store.acceptInbox({
             peerId: peer.id,
@@ -250,6 +283,7 @@ export class FederationBridgeService {
             to: verdict.value.to,
             content: verdict.value.content,
             ref: verdict.value.ref,
+            limits: this.config.limits ?? null,
           })
           send(response, 202, {
             id: accepted.record.inboxId,
@@ -259,6 +293,11 @@ export class FederationBridgeService {
         } catch (error) {
           if (error instanceof DurabilityError && error.code === 'idempotency_conflict') {
             send(response, 409, { error: error.code })
+            return
+          }
+          if (error instanceof DurabilityError && (error.code === 'agent_queue_full' || error.code === 'bridge_queue_full')) {
+            response.setHeader('Retry-After', '60')
+            send(response, 503, { error: error.code })
             return
           }
           throw error
@@ -334,6 +373,83 @@ export class FederationBridgeService {
         })
         return
       }
+      // 0.4.0 skills (F3).
+      const skillsMatch = /^\/v1\/agents\/([a-z][a-z0-9_-]{1,31})\/skills(\/verify)?$/.exec(url.pathname)
+      if (url.pathname === '/v1/skills' || skillsMatch) {
+        if (!this.settingsManager) {
+          send(response, 501, { error: 'agent_settings_unavailable' })
+          return
+        }
+        try {
+          if (method === 'GET' && url.pathname === '/v1/skills') {
+            send(response, 200, { data: this.settingsManager.listSkills() })
+          } else if (method === 'POST' && url.pathname === '/v1/skills') {
+            const meta = this.settingsManager.addSkill(await readJson(request, SKILL_UPLOAD_MAX_BYTES))
+            send(response, meta.duplicate ? 200 : 201, { data: meta })
+          } else if (method === 'PUT' && skillsMatch && !skillsMatch[2]) {
+            const result = await this.settingsManager.assignSkills({
+              agentId: skillsMatch[1],
+              idempotencyKey: request.headers['idempotency-key'],
+              ifMatch: request.headers['if-match'],
+              payload: await readJson(request),
+            })
+            response.setHeader('ETag', `"${result.generation}"`)
+            send(response, 200, { data: result })
+          } else if (method === 'POST' && skillsMatch?.[2]) {
+            send(response, 200, { data: await this.runtime.verifySkills(skillsMatch[1]) })
+          } else {
+            send(response, 405, { error: 'method_not_allowed' })
+          }
+        } catch (error) {
+          send(response, Number.isInteger(error?.status) ? error.status : 500, {
+            error: error?.code ?? 'skill_admin_failed',
+            message: error?.message ?? 'Skill administration failed',
+            ...(error?.lint ? { lint: error.lint } : {}),
+          })
+        }
+        return
+      }
+      // 0.4.0 agent administration. Mutations need Idempotency-Key and If-Match (the settings generation).
+      const agentMatch = /^\/v1\/agents\/([a-z][a-z0-9_-]{1,31})(\/archive)?$/.exec(url.pathname)
+      if (url.pathname === '/v1/agents' || agentMatch) {
+        if (!this.settingsManager) {
+          send(response, 501, { error: 'agent_settings_unavailable' })
+          return
+        }
+        try {
+          if (method === 'GET' && url.pathname === '/v1/agents') {
+            const list = this.settingsManager.list()
+            response.setHeader('ETag', `"${list.generation}"`)
+            send(response, 200, { data: list })
+            return
+          }
+          const headers = {
+            idempotencyKey: request.headers['idempotency-key'],
+            ifMatch: request.headers['if-match'],
+          }
+          let result = null
+          if (method === 'POST' && url.pathname === '/v1/agents') {
+            result = await this.settingsManager.createAgent({ ...headers, payload: await readJson(request) })
+          } else if (method === 'PATCH' && agentMatch && !agentMatch[2]) {
+            result = await this.settingsManager.updateAgent({ ...headers, agentId: agentMatch[1], payload: await readJson(request) })
+          } else if (method === 'POST' && agentMatch?.[2]) {
+            result = await this.settingsManager.archiveAgent({ ...headers, agentId: agentMatch[1], payload: await readJson(request) })
+          }
+          if (!result) {
+            send(response, 405, { error: 'method_not_allowed' })
+            return
+          }
+          response.setHeader('ETag', `"${result.generation}"`)
+          send(response, method === 'POST' && url.pathname === '/v1/agents' && !result.replayed ? 201 : 200, { data: result })
+        } catch (error) {
+          send(response, Number.isInteger(error?.status) ? error.status : 500, {
+            error: error?.code ?? 'agent_admin_failed',
+            message: error?.message ?? 'Agent administration failed',
+            ...(error?.generation ? { generation: error.generation } : {}),
+          })
+        }
+        return
+      }
       if (method === 'GET' && url.pathname === '/v1/dashboard/agent-settings') {
         if (!this.settingsManager) {
           send(response, 501, { error: 'agent_settings_unavailable' })
@@ -354,19 +470,12 @@ export class FederationBridgeService {
         return
       }
       if (method === 'PUT' && url.pathname === '/v1/dashboard/agent-settings') {
-        if (!this.settingsManager) {
-          send(response, 501, { error: 'agent_settings_unavailable' })
-          return
-        }
-        try {
-          const result = await this.settingsManager.update(await readJson(request))
-          send(response, 200, { data: result })
-        } catch (error) {
-          send(response, Number.isInteger(error?.status) ? error.status : 500, {
-            error: error?.code ?? 'agent_settings_failed',
-            message: error?.message ?? 'Agent settings update failed',
-          })
-        }
+        // Retired: it changed an agent without If-Match or Idempotency-Key. Neither the 0.4.0
+        // dashboard nor Marveen uses it; PATCH /v1/agents/:id is the guarded replacement.
+        send(response, 410, {
+          error: 'route_retired',
+          message: 'Use PATCH /v1/agents/:id with If-Match and Idempotency-Key',
+        })
         return
       }
       if (method === 'POST' && url.pathname === '/v1/dashboard/agent-settings/restore') {
@@ -375,7 +484,7 @@ export class FederationBridgeService {
           return
         }
         try {
-          const result = await this.settingsManager.restore(await readJson(request))
+          const result = await this.settingsManager.restore(await readJson(request), { ifMatch: request.headers['if-match'] ?? null })
           send(response, 200, { data: result })
         } catch (error) {
           send(response, Number.isInteger(error?.status) ? error.status : 500, {
@@ -396,8 +505,23 @@ export class FederationBridgeService {
             state: url.searchParams.get('state'),
             agentId: url.searchParams.get('agentId'),
             limit: Number.isSafeInteger(limit) ? limit : 100,
+            needsReconciliation: url.searchParams.get('needsReconciliation') === '1',
           }),
         })
+        return
+      }
+      const reconcileMatch = /^\/v1\/runs\/([0-9a-f-]{36})\/reconcile$/.exec(url.pathname)
+      if (method === 'POST' && reconcileMatch) {
+        if (typeof this.runtime.reconcileRun !== 'function') {
+          send(response, 501, { error: 'run_reconciliation_unavailable' })
+          return
+        }
+        const body = await readJson(request)
+        try {
+          send(response, 200, { data: this.runtime.reconcileRun({ runId: reconcileMatch[1], actor: body?.actor, outcome: body?.outcome, note: body?.note ?? '' }) })
+        } catch (error) {
+          send(response, Number.isInteger(error?.status) ? error.status : 500, { error: error?.code ?? 'reconcile_failed', message: error?.message })
+        }
         return
       }
       if (method === 'GET' && url.pathname === '/v1/inbox') {
@@ -554,6 +678,10 @@ export class FederationBridgeService {
       this.server.once('error', reject)
       this.server.listen(this.config.listen.port, this.config.listen.host, resolve)
     })
+    // Leases of an earlier Bridge process expire at once, but only AFTER the port was bound
+    //: the port is the single-instance lock, so a second instance started by mistake with the
+    // same configuration fails on EADDRINUSE before it can take the running instance's work away.
+    this.releasedStaleLeases = this.store.releaseStaleRuntimeLeases({ currentWorkerId: this.inboxWorker.workerId })
     if (this.autoWorkers) {
       this.interval = setInterval(() => {
         void this.scheduleTick().catch(() => ({

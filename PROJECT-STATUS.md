@@ -1,5 +1,9 @@
 # Marveen Codex Bridge Federation – projektállapot és átadási dokumentum
 
+> **Történeti dokumentum.** A 0.3.x fejlesztés állapotát írja le. A jelenlegi
+> kiadás a 0.4.0, lásd [README.md](README.md) és
+> [RELEASE-0.4.0.md](RELEASE-0.4.0.md).
+
 **Utolsó frissítés:** 2026-08-02
 
 **Aktuális stabil kiadás:** `0.3.1`

@@ -226,8 +226,8 @@ NODE_OPTIONS=--no-warnings "${NODE_BIN}" -e '
     || example.codex?.imageGenerationRequired !== true
     || example.codex?.imageModel !== "gpt-image-2"
     || JSON.stringify(example.codex?.allowedModels) !== JSON.stringify(["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"])
-    || example.codex?.turnTimeoutMs !== 2_700_000
-    || example.workers?.runtimeLeaseMs !== 2_700_000
+    || example.codex?.turnTimeoutMs !== 3_600_000
+    || example.workers?.runtimeLeaseMs !== 3_600_000
   ) {
     throw new Error("invalid example config")
   }

@@ -4,7 +4,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { isValidSegment } from './federation-contract.mjs'
 import { requiredPeerConfiguration } from './peer-config.mjs'
 import { BRIDGE_ALLOWED_MODELS, isValidModelEffort } from './model-policy.mjs'
@@ -17,6 +17,19 @@ const APPROVAL_POLICIES = new Set(['never', 'manual'])
 const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 const DEFAULT_ALLOWED_MODELS = BRIDGE_ALLOWED_MODELS
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/
+// 0.4.0: stable, lower-case agent ids; an archived id is a tombstone and can never be reused.
+// KISPROGI 0.4.0 M1: per-agent intake allowlist of qualified federation senders (lowercase system/agent)
+export const DEFAULT_ALLOWED_SENDER = 'bela/bela'
+// the owner agent on the agent's own peer (the Marveen main agent); live peer id 'bela', so bela/bela
+const OWNER_AGENT = 'bela'
+const QUALIFIED_SENDER = /^[a-z0-9][a-z0-9_-]{0,63}\/[a-z0-9][a-z0-9_-]{0,63}$/
+
+export const AGENT_ID = /^[a-z][a-z0-9_-]{1,31}$/
+export const HARD_MAX_AGENTS = 10
+export const AGENT_LIFECYCLES = Object.freeze(['active', 'paused'])
+// One Codex turn may take up to 60 minutes; the runtime lease is renewed while it runs.
+export const DEFAULT_TURN_TIMEOUT_MS = 3_600_000
+export const DEFAULT_RUNTIME_LEASE_MS = 3_600_000
 
 function privateRegularFile(path, label) {
   const stat = lstatSync(path)
@@ -150,15 +163,31 @@ export function loadServiceConfig(path) {
   const allowedModels = modelAllowlist(input.codex.allowedModels)
   const adminTokenFile = resolveFile(configPath, input.admin?.tokenFile, 'admin.tokenFile')
   const adminToken = readToken(adminTokenFile, 'admin token file')
-  if (!Array.isArray(input.agents) || input.agents.length === 0 || input.agents.length > 100) {
-    throw new Error('agents must contain between 1 and 100 entries')
+  const maxAgents = integer(input.limits?.maxAgents, HARD_MAX_AGENTS, { min: 1, max: HARD_MAX_AGENTS }, 'limits.maxAgents')
+  const maxQueuedPerAgent = integer(input.limits?.maxQueuedPerAgent, 20, { min: 1, max: 100 }, 'limits.maxQueuedPerAgent')
+  const limits = {
+    maxAgents,
+    maxConcurrentTurns: integer(input.limits?.maxConcurrentTurns, 3, { min: 1, max: HARD_MAX_AGENTS }, 'limits.maxConcurrentTurns'),
+    maxQueuedPerAgent,
+    maxQueuedTotal: integer(input.limits?.maxQueuedTotal, 60, { min: maxQueuedPerAgent, max: 1000 }, 'limits.maxQueuedTotal'),
   }
+  if (!Array.isArray(input.agents) || input.agents.length === 0 || input.agents.length > maxAgents) {
+    throw new Error(`agents must contain between 1 and ${maxAgents} entries`)
+  }
+  const tombstones = input.agentTombstones ?? []
+  if (!Array.isArray(tombstones) || tombstones.length > 1000 || tombstones.some((id) => typeof id !== 'string' || !AGENT_ID.test(id))) {
+    throw new Error('agentTombstones must be a list of agent ids')
+  }
+  const tombstoneSet = new Set(tombstones)
   const agentIds = new Set()
   const agents = input.agents.map((agent) => {
-    if (!agent || typeof agent !== 'object' || !isValidSegment(agent.id)) {
+    if (!agent || typeof agent !== 'object' || !isValidSegment(agent.id) || !AGENT_ID.test(agent.id)) {
       throw new Error('agent id is invalid')
     }
     if (agentIds.has(agent.id)) throw new Error(`duplicate agent '${agent.id}'`)
+    if (tombstoneSet.has(agent.id)) throw new Error(`agent id '${agent.id}' belongs to an archived agent and cannot be reused`)
+    const lifecycle = agent.lifecycle ?? 'active'
+    if (!AGENT_LIFECYCLES.includes(lifecycle)) throw new Error(`agent '${agent.id}' lifecycle is invalid`)
     agentIds.add(agent.id)
     if (typeof agent.displayName !== 'string' || agent.displayName.length > 120) {
       throw new Error(`agent '${agent.id}' displayName is invalid`)
@@ -197,9 +226,79 @@ export function loadServiceConfig(path) {
     ) {
       throw new Error(`agent '${agent.id}' developerInstructions is invalid`)
     }
+    let readOnlyRoots = []
+    if (agent.readOnlyRoots !== undefined) {
+      if (!Array.isArray(agent.readOnlyRoots) || agent.readOnlyRoots.length > 10) {
+        throw new Error(`agent '${agent.id}' readOnlyRoots must be an array of at most 10 directories`)
+      }
+      readOnlyRoots = agent.readOnlyRoots.map((root, index) => {
+        const label = `agent '${agent.id}' readOnlyRoots[${index}]`
+        try {
+          return absoluteExistingDirectory(root, label)
+        } catch (error) {
+          if (String(error.message).startsWith(label)) throw error
+          throw new Error(`${label} must be an existing directory`)
+        }
+      })
+    }
+    const skills = agent.skills ?? []
+    if (!Array.isArray(skills) || skills.length > 12) throw new Error(`agent '${agent.id}' skills must be a list of at most 12 skills`)
+    const skillNames = new Set()
+    for (const skill of skills) {
+      if (
+        !skill || typeof skill !== 'object'
+        || typeof skill.name !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(skill.name)
+        || typeof skill.version !== 'string' || !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(skill.version)
+        || typeof skill.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(skill.sha256)
+        || skillNames.has(skill.name)
+      ) {
+        throw new Error(`agent '${agent.id}' skills entry is invalid`)
+      }
+      skillNames.add(skill.name)
+    }
+    // ChatGPT-account connectors (codex_apps) the agent may use: tool-level allowlist, everything else off.
+    const appTools = agent.appTools ?? []
+    if (!Array.isArray(appTools) || appTools.length > 5) throw new Error(`agent '${agent.id}' appTools must be a list of at most 5 apps`)
+    const connectorIds = new Set()
+    for (const app of appTools) {
+      if (
+        !app || typeof app !== 'object'
+        || typeof app.connectorId !== 'string' || !/^[a-z][a-z0-9_]{2,79}$/.test(app.connectorId)
+        || typeof app.slug !== 'string' || !/^[a-z][a-z0-9_]{1,40}$/.test(app.slug)
+        || !Array.isArray(app.actions) || app.actions.length === 0 || app.actions.length > 30
+        || app.actions.some((action) => typeof action !== 'string' || !/^[a-z][a-z0-9_]{1,80}$/.test(action))
+        || connectorIds.has(app.connectorId)
+      ) {
+        throw new Error(`agent '${agent.id}' appTools entry is invalid`)
+      }
+      connectorIds.add(app.connectorId)
+    }
+    if (agent.webSearchEnabled !== undefined && typeof agent.webSearchEnabled !== 'boolean') {
+      throw new Error(`agent '${agent.id}' webSearchEnabled must be a boolean`)
+    }
+    // Who may give this agent work: qualified federation senders, checked at intake before any
+    // turn. Default (below, once the peer is known): only the owner, `<federationPeer>/bela` (live: bela/bela);
+    // extendable here in the configuration, not through the admin API.
+    const allowedSenders = agent.allowedSenders ?? [DEFAULT_ALLOWED_SENDER]
+    if (!Array.isArray(allowedSenders) || allowedSenders.length === 0 || allowedSenders.length > 20
+      || allowedSenders.some((sender) => typeof sender !== 'string' || !QUALIFIED_SENDER.test(sender))) {
+      throw new Error(`agent '${agent.id}' allowedSenders must be a non-empty list of at most 20 qualified senders like bela/bela`)
+    }
+    // Web reading and connectors never together: a connector's content (an e-mail) could leave in a
+    // search query or a fetched URL.
+    if (agent.webSearchEnabled === true && appTools.length > 0) {
+      throw new Error(`agent '${agent.id}' cannot have web search together with connectors (appTools)`)
+    }
     return {
       id: agent.id,
       displayName: agent.displayName || agent.id,
+      lifecycle,
+      skills: skills.map((skill) => ({ name: skill.name, version: skill.version, sha256: skill.sha256 })),
+      workspaceManaged: agent.workspaceManaged === true,
+      appTools: appTools.map((app) => ({ connectorId: app.connectorId, slug: app.slug, actions: [...new Set(app.actions)].sort() })),
+      webSearchEnabled: agent.webSearchEnabled === true,
+      allowedSenders: agent.allowedSenders === undefined ? null : [...new Set(allowedSenders)],
+      readOnlyRoots,
       model: agent.model,
       workspacePath,
       sandboxMode,
@@ -213,6 +312,15 @@ export function loadServiceConfig(path) {
         : undefined,
     }
   })
+  for (const agent of agents) {
+    for (const other of agents) {
+      if (other === agent) continue
+      const rel = relative(agent.workspacePath, other.workspacePath)
+      if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+        throw new Error(`agent '${other.id}' workspacePath overlaps the workspace of agent '${agent.id}'`)
+      }
+    }
+  }
   if (!Array.isArray(input.peers) || input.peers.length === 0) {
     throw new Error('at least one Federation peer is required')
   }
@@ -264,7 +372,8 @@ export function loadServiceConfig(path) {
         `agent '${agent.id}' federationPeer must identify a configured peer`,
       )
     }
-    return { ...agent, federationPeer: federationPeer.toLowerCase() }
+    const peerId = federationPeer.toLowerCase()
+    return { ...agent, federationPeer: peerId, allowedSenders: agent.allowedSenders ?? [`${peerId}/${OWNER_AGENT}`] }
   })
 
   return {
@@ -291,7 +400,7 @@ export function loadServiceConfig(path) {
       ),
       turnTimeoutMs: integer(
         input.codex.turnTimeoutMs,
-        2_700_000,
+        DEFAULT_TURN_TIMEOUT_MS,
         { min: 10_000, max: 3_600_000 },
         'codex.turnTimeoutMs',
       ),
@@ -301,6 +410,7 @@ export function loadServiceConfig(path) {
         { min: 1_000, max: 3_600_000 },
         'codex.approvalTimeoutMs',
       ),
+      toolPolicyCanary: boolean(input.codex.toolPolicyCanary, true, 'codex.toolPolicyCanary'),
       imageGenerationRequired: boolean(
         input.codex.imageGenerationRequired,
         true,
@@ -326,8 +436,11 @@ export function loadServiceConfig(path) {
       ),
     },
     admin: { tokenFile: adminTokenFile, token: adminToken },
+    limits,
+    agentTombstones: [...tombstoneSet],
     agents: effectiveAgents,
     peers,
+    alerts: alertsConfig(input.alerts),
     workers: {
       intervalMs: integer(
         input.workers?.intervalMs,
@@ -337,8 +450,8 @@ export function loadServiceConfig(path) {
       ),
       runtimeLeaseMs: integer(
         input.workers?.runtimeLeaseMs,
-        2_700_000,
-        { min: 1_000, max: 3_600_000 },
+        DEFAULT_RUNTIME_LEASE_MS,
+        { min: 1_000, max: 4_000_000 },
         'workers.runtimeLeaseMs',
       ),
       runtimeMaxAttempts: integer(
@@ -346,6 +459,13 @@ export function loadServiceConfig(path) {
         3,
         { min: 1, max: 20 },
         'workers.runtimeMaxAttempts',
+      ),
+      // How long a task may wait in the queue while the runtime is down before it fails for good.
+      runtimeMaxWaitMs: integer(
+        input.workers?.runtimeMaxWaitMs,
+        2_700_000,
+        { min: 60_000, max: 86_400_000 },
+        'workers.runtimeMaxWaitMs',
       ),
       deliveryTimeoutMs: integer(
         input.workers?.deliveryTimeoutMs,
@@ -367,6 +487,16 @@ export function loadServiceConfig(path) {
       ),
     },
   }
+}
+
+// Optional forwarding of alert events (refused escalation, repaired workspace path, tool-policy violation) as a
+// short Federation message to one Marveen agent.
+function alertsConfig(value) {
+  if (value === undefined || value === null) return { to: null, intervalMs: 15 * 60 * 1000 }
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('alerts must be an object')
+  const to = value.to ?? null
+  if (to !== null && (typeof to !== 'string' || !/^[a-z][a-z0-9_-]{1,31}$/.test(to))) throw new Error('alerts.to must be a Marveen agent id')
+  return { to, intervalMs: integer(value.intervalMs, 15 * 60 * 1000, { min: 60_000, max: 24 * 3_600_000 }, 'alerts.intervalMs') }
 }
 
 export function publicConfig(config) {

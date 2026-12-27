@@ -1,5 +1,20 @@
 # Változásnapló
 
+## 0.4.0 – 2026-12
+
+Több Codex-ügynök (legfeljebb 10, egyszerre 3 futó turn), ügynökönkénti
+beállítás-váltás App Server-újraindítás nélkül, admin API If-Match és
+Idempotency-Key védelemmel, kezelt munkakönyvtárak, ügynökönkénti skillek
+hash-ellenőrzött könyvtárból, NEEDS_RECONCILIATION, 60 perces turn.
+Részletek: `RELEASE-0.4.0.md`.
+
+## 0.3.6 és 0.3.15 között – 2026-12
+
+Külön nem kiadott biztonsági és stabilitási javítások, a 0.4.0 mindet
+tartalmazza: ügynökönkénti jogosultsági profil, környezet-allowlist,
+eszközlista-ellenőrzés, csatlakozók tulajdonoshoz kötése, App
+Server-helyreállítás.
+
 ## 0.3.5 – 2026-11
 
 Új GPT-6 modellek az engedélyezési listában (`gpt-6.1-terra`, `gpt-6.2-sol`,

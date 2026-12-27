@@ -1,3 +1,4 @@
+import './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
@@ -189,7 +190,8 @@ test('restore returns to the previous settings and creates an undo backup', asyn
     reasoningEffort: 'low',
     confirm: true,
   })
-  const restored = await env.manager.restore({ actor: 'Istvan', confirm: true })
+  await assert.rejects(env.manager.restore({ actor: 'Istvan', confirm: true }), (error) => error.code === 'if_match_required' && error.status === 428)
+  const restored = await env.manager.restore({ actor: 'Istvan', confirm: true }, { ifMatch: `"${env.manager.generation()}"` })
   assert.equal(restored.settings.developerInstructions, 'Eredeti fejlesztői szerepkör.')
   assert.equal(restored.settings.reasoningEffort, 'high')
   assert.equal(restored.settings.model, 'gpt-5.6-terra')
@@ -224,87 +226,81 @@ test('runtime restart failure restores the configuration and records failure', a
   assert.equal(audit.rollbackRuntimeReady, true)
 })
 
-test('runtime reconfiguration invalidates the old thread and starts a new generation', async () => {
-  const original = { id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' }
-  const next = { id: 'programozo', model: 'gpt-5.6-sol', reasoningEffort: 'xhigh', developerInstructions: 'Új' }
+function reconfigureFixture(t, agents) {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-040-reconfigure-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const withWorkspaces = agents.map((agent) => {
+    const workspacePath = join(root, `ws-${agent.id}`)
+    mkdirSync(workspacePath)
+    return { sandboxMode: 'workspace-write', networkEnabled: false, ...agent, workspacePath }
+  })
   const runtime = new CodexAppServerRuntime({
-    config: { codex: { allowedModels: ['gpt-5.6-terra', 'gpt-5.6-sol'] }, agents: [original] },
+    config: { codex: { allowedModels: ['gpt-5.6-terra', 'gpt-5.6-sol'], runtimeRoot: join(root, 'runtime') }, agents: withWorkspaces },
     environment: {},
   })
   const invalidated = []
-  runtime.state = { invalidateThread: (agentId) => invalidated.push(agentId) }
+  runtime.state = { getThread: () => null, invalidateThread: (agentId) => invalidated.push(agentId) }
   runtime.approvals = { list: () => [] }
   let restarts = 0
-  runtime.stop = async () => {}
+  runtime.stop = async () => { restarts += 1 }
+  runtime.start = async () => { restarts += 1 }
   runtime.assertModelSelectable = () => {}
-  runtime.start = async () => { restarts += 1; runtime.generation = restarts }
-  const result = await runtime.reconfigureAgent(next)
-  assert.deepEqual(invalidated, ['programozo'])
-  assert.equal(restarts, 1)
-  assert.equal(runtime.agents.get('programozo').reasoningEffort, 'xhigh')
-  assert.equal(runtime.agents.get('programozo').model, 'gpt-5.6-sol')
-  assert.deepEqual(result, { agentId: 'programozo', generation: 1 })
+  runtime.generation = 7
+  return { runtime, invalidated, restarts: () => restarts, agents: withWorkspaces }
+}
+
+test('0.4.0 reconfiguration changes one agent without restarting the App Server or touching the others', async (t) => {
+  const env = reconfigureFixture(t, [
+    { id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' },
+    { id: 'okoska', model: 'gpt-5.6-terra', reasoningEffort: 'medium', developerInstructions: 'Szöveg' },
+  ])
+  env.runtime.activeAgents.add('okoska')
+  const next = { ...env.agents[0], model: 'gpt-5.6-sol', reasoningEffort: 'xhigh', developerInstructions: 'Új' }
+  const result = await env.runtime.reconfigureAgent(next)
+  assert.equal(env.restarts(), 0, 'no global stop/start')
+  assert.deepEqual(env.invalidated, ['programozo'])
+  assert.equal(env.runtime.agents.get('programozo').model, 'gpt-5.6-sol')
+  assert.equal(env.runtime.agents.get('programozo').reasoningEffort, 'xhigh')
+  assert.deepEqual(env.runtime.agents.get('okoska'), env.agents[1], 'the other agent is unchanged')
+  assert.ok(env.runtime.activeAgents.has('okoska'), 'the other agent keeps running')
+  assert.deepEqual(result, { agentIds: ['programozo'], agentId: 'programozo', generation: 7 })
 })
 
-test('failed runtime reconfiguration restores the previous agent without invalidating its thread', async () => {
-  const original = { id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' }
-  const next = { id: 'programozo', model: 'gpt-5.6-sol', reasoningEffort: 'xhigh', developerInstructions: 'Új' }
-  const runtime = new CodexAppServerRuntime({
-    config: { codex: { allowedModels: ['gpt-5.6-terra', 'gpt-5.6-sol'] }, agents: [original] },
-    environment: {},
-  })
-  const invalidated = []
-  runtime.state = { invalidateThread: (agentId) => invalidated.push(agentId) }
-  runtime.approvals = { list: () => [] }
-  runtime.stop = async () => {}
-  runtime.assertModelSelectable = () => {}
-  let starts = 0
-  runtime.start = async () => {
-    starts += 1
-    if (starts === 1) throw Object.assign(new Error('new model failed'), {
-      code: 'model_unavailable',
-    })
-  }
-  await assert.rejects(runtime.reconfigureAgent(next), { code: 'model_unavailable' })
-  assert.equal(starts, 2)
-  assert.deepEqual(invalidated, [])
-  assert.equal(runtime.agents.get('programozo').reasoningEffort, 'high')
-  assert.equal(runtime.agents.get('programozo').model, 'gpt-5.6-terra')
-
-  const fatalRuntime = new CodexAppServerRuntime({
-    config: { codex: { allowedModels: ['gpt-5.6-terra', 'gpt-5.6-sol'] }, agents: [original] },
-    environment: {},
-  })
-  fatalRuntime.state = { invalidateThread: (agentId) => invalidated.push(agentId) }
-  fatalRuntime.approvals = { list: () => [] }
-  fatalRuntime.stop = async () => {}
-  fatalRuntime.assertModelSelectable = () => {}
-  fatalRuntime.start = async () => {
-    throw Object.assign(new Error('start failed'), { code: 'app_server_start_failed' })
-  }
+test('0.4.0 failed reconfiguration (model unavailable) leaves the agent and its thread untouched', async (t) => {
+  const env = reconfigureFixture(t, [{ id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' }])
+  env.runtime.assertModelSelectable = () => { throw Object.assign(new Error('unavailable'), { code: 'model_unavailable' }) }
+  await assert.rejects(env.runtime.reconfigureAgent({ ...env.agents[0], model: 'gpt-5.6-sol' }), { code: 'model_unavailable' })
+  assert.equal(env.runtime.agents.get('programozo').model, 'gpt-5.6-terra')
+  assert.deepEqual(env.invalidated, [])
+  assert.equal(env.restarts(), 0)
   await assert.rejects(
-    fatalRuntime.reconfigureAgent(next),
-    (error) => (
-      error.code === 'runtime_rollback_failed'
-      && error.status === 503
-      && error.rollbackError?.code === 'app_server_start_failed'
-    ),
+    env.runtime.reconfigureAgent({ ...env.agents[0], readOnlyRoots: ['/'] }),
+    (error) => error.code === 'sandbox_config_invalid' && error.status === 400,
   )
-  assert.equal(fatalRuntime.agents.get('programozo').model, 'gpt-5.6-terra')
-  assert.deepEqual(invalidated, [])
+  assert.deepEqual(env.runtime.agents.get('programozo'), env.agents[0])
 })
 
-test('runtime reconfiguration refuses active work and pending approval', async () => {
-  const original = { id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' }
-  const runtime = new CodexAppServerRuntime({
-    config: { codex: { allowedModels: ['gpt-5.6-terra'] }, agents: [original] },
-    environment: {},
-  })
-  runtime.activeAgents.add('programozo')
-  await assert.rejects(runtime.reconfigureAgent(original), { code: 'runtime_busy' })
-  runtime.activeAgents.clear()
-  runtime.approvals = { list: () => [{ approvalId: 'pending' }] }
-  await assert.rejects(runtime.reconfigureAgent(original), { code: 'approval_pending' })
+test('0.4.0 reconfiguration of a running agent: the turn keeps its thread, the next turn gets a new one', async (t) => {
+  const env = reconfigureFixture(t, [{ id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'Régi' }])
+  env.runtime.activeAgents.add('programozo')
+  env.runtime.approvals = { list: () => [{ approvalId: 'pending' }] }
+  await env.runtime.reconfigureAgent({ ...env.agents[0], reasoningEffort: 'medium' })
+  assert.deepEqual(env.invalidated, [], 'the running turn thread is not invalidated under it')
+  assert.equal(env.runtime.agents.get('programozo').reasoningEffort, 'medium')
+  assert.equal(env.restarts(), 0)
+})
+
+test('0.4.0 an agent with a running turn cannot be archived (removed from the set)', async (t) => {
+  const env = reconfigureFixture(t, [
+    { id: 'programozo', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'A' },
+    { id: 'okoska', model: 'gpt-5.6-terra', reasoningEffort: 'high', developerInstructions: 'B' },
+  ])
+  env.runtime.activeAgents.add('okoska')
+  await assert.rejects(env.runtime.applyAgents([env.agents[0]]), (error) => error.code === 'runtime_busy' && error.status === 409)
+  assert.ok(env.runtime.agents.has('okoska'))
+  env.runtime.activeAgents.clear()
+  await env.runtime.applyAgents([env.agents[0]])
+  assert.equal(env.runtime.agents.has('okoska'), false)
 })
 
 test('GPT-6.1 Sol medium and high are available while none is rejected atomically', async (t) => {
@@ -329,4 +325,63 @@ test('GPT-6.1 Sol medium and high are available while none is rejected atomicall
   assert.deepEqual(readFileSync(env.configPath), unchanged)
   assert.equal(env.manager.backups().length, 2)
   assert.equal(env.calls.length, 2)
+})
+
+test('restore never brings back network, connectors or web search that were removed after the backup (security audit run-1)', async (t) => {
+  const env = fixture(t)
+  const withAuthority = JSON.parse(readFileSync(env.configPath, 'utf8'))
+  // web search and connectors never together: the connector authority is checked here, web search below
+  Object.assign(withAuthority.agents[0], {
+    networkEnabled: true,
+    readOnlyRoots: [env.root],
+    appTools: [{ connectorId: 'connector_2128aebfecb84f64a069897515042a44', slug: 'gmail', actions: ['read_email', 'send_email'] }],
+  })
+  privateFile(env.configPath, `${JSON.stringify(withAuthority, null, 2)}\n`)
+  const first = new AgentSettingsManager({ configPath: env.configPath, config: loadServiceConfig(env.configPath), runtime: env.runtime, clock: () => 1_785_600_000_000 })
+  // An API change made while the agent still had the authority: its backup holds that authority.
+  await first.update({ actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerepkör.', reasoningEffort: 'low', confirm: true })
+  // The operator then removes the authority outside the API and restarts.
+  const hardened = JSON.parse(readFileSync(env.configPath, 'utf8'))
+  Object.assign(hardened.agents[0], { networkEnabled: false, webSearchEnabled: false, appTools: [], readOnlyRoots: [] })
+  privateFile(env.configPath, `${JSON.stringify(hardened, null, 2)}\n`)
+  const manager = new AgentSettingsManager({ configPath: env.configPath, config: loadServiceConfig(env.configPath), runtime: env.runtime, clock: () => 1_785_600_000_100 })
+  const restored = await manager.restore({ actor: 'Istvan', confirm: true }, { ifMatch: manager.generation() })
+  assert.equal(restored.settings.model, 'gpt-5.6-terra', 'the API-managed fields come back')
+  assert.equal(restored.settings.developerInstructions, 'Eredeti fejlesztői szerepkör.')
+  const onDisk = JSON.parse(readFileSync(env.configPath, 'utf8')).agents[0]
+  assert.equal(onDisk.networkEnabled, false)
+  assert.equal(onDisk.webSearchEnabled, false)
+  assert.deepEqual(onDisk.appTools, [])
+  assert.deepEqual(onDisk.readOnlyRoots, [])
+  const reconfigured = env.calls.at(-1)
+  assert.equal(reconfigured.networkEnabled, false)
+  assert.deepEqual(reconfigured.appTools ?? [], [])
+  assert.equal(reconfigured.webSearchEnabled ?? false, false)
+})
+
+test('restore refuses a backup with a different set of agents', async (t) => {
+  const env = fixture(t)
+  await env.manager.update({ actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerepkör.', reasoningEffort: 'low', confirm: true })
+  const current = JSON.parse(readFileSync(env.configPath, 'utf8'))
+  current.agents[0].id = 'okoska'
+  privateFile(env.configPath, `${JSON.stringify(current, null, 2)}\n`)
+  const manager = new AgentSettingsManager({ configPath: env.configPath, config: loadServiceConfig(env.configPath), runtime: env.runtime, clock: () => 1_785_600_000_100 })
+  await assert.rejects(manager.restore({ actor: 'Istvan', confirm: true }, { ifMatch: manager.generation() }), (error) => error.code === 'agent_set_changed')
+  assert.equal(JSON.parse(readFileSync(env.configPath, 'utf8')).agents[0].id, 'okoska')
+})
+
+test('restore never brings back web search that was removed after the backup', async (t) => {
+  const env = fixture(t)
+  const withWeb = JSON.parse(readFileSync(env.configPath, 'utf8'))
+  Object.assign(withWeb.agents[0], { webSearchEnabled: true, appTools: [] })
+  privateFile(env.configPath, `${JSON.stringify(withWeb, null, 2)}\n`)
+  const first = new AgentSettingsManager({ configPath: env.configPath, config: loadServiceConfig(env.configPath), runtime: env.runtime, clock: () => 1_785_600_000_000 })
+  await first.update({ actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerepkör.', reasoningEffort: 'low', confirm: true })
+  const hardened = JSON.parse(readFileSync(env.configPath, 'utf8'))
+  hardened.agents[0].webSearchEnabled = false
+  privateFile(env.configPath, `${JSON.stringify(hardened, null, 2)}\n`)
+  const manager = new AgentSettingsManager({ configPath: env.configPath, config: loadServiceConfig(env.configPath), runtime: env.runtime, clock: () => 1_785_600_000_100 })
+  await manager.restore({ actor: 'Istvan', confirm: true }, { ifMatch: manager.generation() })
+  assert.equal(JSON.parse(readFileSync(env.configPath, 'utf8')).agents[0].webSearchEnabled, false)
+  assert.equal(env.calls.at(-1).webSearchEnabled ?? false, false)
 })

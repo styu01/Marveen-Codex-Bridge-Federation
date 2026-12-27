@@ -1,6 +1,6 @@
 {
   "name": "marveen-codex-bridge-federation",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,7 +9,8 @@
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.mjs",
     "verify": "bash scripts/verify-phase7.sh",
-    "check": "node --check src/*.mjs && node --check web/app.js"
+    "check": "node --check src/*.mjs && node --check web/app.js",
+    "test:p0-real": "MARVEEN_CODEX_BRIDGE_REAL_CODEX_BIN=\"${MARVEEN_CODEX_BRIDGE_REAL_CODEX_BIN:-$HOME/.local/opt/codex-cli-0.171.0/codex-bridge}\" node --test --test-concurrency=1 test/p0-real-codex-sandbox.test.mjs"
   },
   "dependencies": {
     "better-sqlite3": "11.10.0"

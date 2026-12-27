@@ -232,3 +232,25 @@ test('GPT-6 model-specific reasoning efforts are validated before runtime startu
   env.save(updated('gpt-5.6-terra', 'ultra'))
   assert.equal(loadServiceConfig(env.paths.config).agents[0].reasoningEffort, 'ultra')
 })
+
+test('0.3.6 readOnlyRoots: optional, absolute real directories only, at most 10', (t) => {
+  const env = setup(t)
+  assert.deepEqual(loadServiceConfig(env.paths.config).agents[0].readOnlyRoots, [])
+  const docs = join(env.paths.root, 'docs')
+  mkdirSync(docs)
+  env.save({ ...env.input, agents: [{ ...env.input.agents[0], readOnlyRoots: [docs] }] })
+  assert.deepEqual(loadServiceConfig(env.paths.config).agents[0].readOnlyRoots, [docs])
+  const bad = [
+    ['relative', ['docs']],
+    ['missing', [join(env.paths.root, 'missing')]],
+    ['not an array', docs],
+    ['too many', Array.from({ length: 11 }, () => docs)],
+  ]
+  const link = join(env.paths.root, 'docs-link')
+  symlinkSync(docs, link)
+  bad.push(['symlink', [link]])
+  for (const [label, value] of bad) {
+    env.save({ ...env.input, agents: [{ ...env.input.agents[0], readOnlyRoots: value }] })
+    assert.throws(() => loadServiceConfig(env.paths.config), /readOnlyRoots/, label)
+  }
+})

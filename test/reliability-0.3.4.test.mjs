@@ -1,3 +1,4 @@
+import './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,11 +34,11 @@ function worker(store, runtime, leaseMs = 120, workerId = 'worker-a') {
   })
 }
 
-test('0.3.4 default runtime lease is forty-five minutes', () => {
+test('0.4.0 default runtime lease is sixty minutes', () => {
   const instance = new FederationInboxOrchestrator({
     store: {}, runtime: { run() {} }, systemId: 'codex', workerId: 'w',
   })
-  assert.equal(instance.leaseMs, 2_700_000)
+  assert.equal(instance.leaseMs, 3_600_000)
   assert.equal(instance.heartbeatIntervalMs, 30_000)
 })
 
@@ -108,7 +109,7 @@ function runtimeForDeadline(timeoutMs, request) {
   const runtime = new CodexAppServerRuntime({
     config: { agents: [], codex: { turnTimeoutMs: timeoutMs } },
   })
-  runtime.client = { request }
+  runtime.client = { request, running: true }
   return runtime
 }
 

@@ -5,6 +5,10 @@ import readline from 'node:readline'
 const MAX_PROTOCOL_LINE_BYTES = 8 * 1024 * 1024
 const MAX_STDERR_LINE_CHARS = 2_048
 const MAX_STDERR_TAIL_LINES = 8
+// after the process exit, how long the lines already written may still be read before the session counts as ended
+const EXIT_DRAIN_MS = 500
+// after SIGKILL, how long stop() still waits for the exit event
+const STOP_AFTER_KILL_MS = 2_000
 
 export function sanitizeCodexStderr(value) {
   let line = String(value ?? '')
@@ -42,6 +46,7 @@ export class CodexProtocolClient extends EventEmitter {
     requestTimeoutMs,
     startupTimeoutMs,
     environment = process.env,
+    args = ['app-server', '--stdio'],
     serverRequestHandler,
     onStderr = () => {},
   }) {
@@ -51,6 +56,7 @@ export class CodexProtocolClient extends EventEmitter {
     this.requestTimeoutMs = requestTimeoutMs
     this.startupTimeoutMs = startupTimeoutMs
     this.environment = environment
+    this.args = [...args]
     this.serverRequestHandler = serverRequestHandler
     this.onStderr = onStderr
     this.child = null
@@ -62,7 +68,9 @@ export class CodexProtocolClient extends EventEmitter {
   }
 
   get running() {
-    return Boolean(this.child && this.child.exitCode === null && !this.child.killed)
+    // signalCode too: a process killed from outside (SIGKILL by the OOM killer or an operator) has exitCode null and
+    // killed false (security audit run-5, verifier of the L1 candidate)
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.child.killed)
   }
 
   get pendingCount() {
@@ -73,7 +81,7 @@ export class CodexProtocolClient extends EventEmitter {
     if (this.child) return
     this.stopping = false
     this.stderrTail = []
-    const child = spawn(this.binary, ['app-server', '--stdio'], {
+    const child = spawn(this.binary, this.args, {
       cwd: this.cwd,
       env: this.environment,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -85,9 +93,16 @@ export class CodexProtocolClient extends EventEmitter {
       exitHandled = true
       this.handleExit(error)
     })
-    child.once('close', (code, signal) => {
+    const onChildGone = (code, signal) => {
       if (exitHandled) return
       exitHandled = true
+      clearTimeout(drainTimer)
+      // A grandchild that inherited stdout/stderr keeps the pipes open: they belong to a dead session, and a later
+      // line on them must never reach the pending requests of a new one.
+      stdout.close()
+      stderr.close()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
       if (this.child === child) this.child = null
       if (!this.stopping) {
         const stderrTail = this.stderrTail.join('\n')
@@ -98,7 +113,26 @@ export class CodexProtocolClient extends EventEmitter {
           { code, signal, stderrTail: [...this.stderrTail] },
         ))
       }
+    }
+    // 'close' waits for the pipes; a grandchild holding them would delay it without end. The
+    // exit of the process itself counts too, after a short drain window for the lines already written.
+    let drainTimer = null
+    child.once('close', onChildGone)
+    child.once('exit', (code, signal) => {
+      drainTimer = setTimeout(() => onChildGone(code, signal), EXIT_DRAIN_MS)
+      drainTimer.unref?.()
     })
+    // A write to an App Server that just died fails asynchronously with EPIPE on stdin. Without a listener that
+    // 'error' event ended the whole Bridge process (0.3.13, found in the real SIGKILL measurement; in 0.3.12 too).
+    // The exit itself is handled by the exit/close path, which rejects the pending requests.
+    for (const [name, stream] of [['stdin', child.stdin], ['stdout', child.stdout], ['stderr', child.stderr]]) {
+      stream?.on('error', (error) => {
+        this.emit('protocol-error', {
+          code: `app_server_${name}_error`,
+          message: sanitizeCodexStderr(error?.code ?? error?.message ?? 'stream error'),
+        })
+      })
+    }
     const stdout = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     stdout.on('line', (line) => {
       void this.handleLine(line).catch((error) => {
@@ -123,7 +157,7 @@ export class CodexProtocolClient extends EventEmitter {
         clientInfo: {
           name: 'marveen_codex_bridge_federation',
           title: 'Marveen Codex Bridge Federation',
-          version: '0.3.5',
+          version: '0.4.0',
         },
         capabilities: {
           experimentalApi: true,
@@ -144,13 +178,29 @@ export class CodexProtocolClient extends EventEmitter {
     if (!child) return
     this.stopping = true
     this.child = null
-    const exited = new Promise((resolve) => child.once('exit', resolve))
-    child.stdin.end()
-    child.kill('SIGTERM')
-    const timer = setTimeout(() => child.kill('SIGKILL'), graceMs)
-    timer.unref()
-    await exited.catch(() => {})
-    clearTimeout(timer)
+    // The process may already be gone ('exit' emitted before this call): waiting for that event would never end
+    //. Otherwise SIGTERM, SIGKILL after the grace period, and a bounded wait after that.
+    const gone = () => child.exitCode !== null || child.signalCode !== null
+    if (!gone()) {
+      let killTimer = null
+      let giveUpTimer = null
+      await new Promise((resolve) => {
+        child.once('exit', resolve)
+        if (gone()) { resolve(); return }
+        try { child.stdin.end() } catch {}
+        child.kill('SIGTERM')
+        killTimer = setTimeout(() => {
+          child.kill('SIGKILL')
+          giveUpTimer = setTimeout(resolve, STOP_AFTER_KILL_MS)
+          giveUpTimer.unref?.()
+        }, graceMs)
+        killTimer.unref?.()
+      })
+      clearTimeout(killTimer)
+      clearTimeout(giveUpTimer)
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
     this.rejectAll(new CodexProtocolError(
       'app_server_stopped',
       'Codex App Server stopped',
@@ -309,6 +359,10 @@ export async function declineServerRequest(request) {
   ) {
     return { decision: 'decline' }
   }
+  // Legacy approval requests and permission-grant requests: refused explicitly, never a
+  // JSON-RPC error whose handling by Codex is not specified.
+  if (request.method === 'applyPatchApproval' || request.method === 'execCommandApproval') return { decision: 'denied' }
+  if (request.method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' }
   if (request.method === 'item/tool/requestUserInput') return { answers: {} }
   if (request.method === 'mcpServer/elicitation/request') {
     return { action: 'decline', content: null, _meta: null }

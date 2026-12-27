@@ -112,7 +112,8 @@ test('migration is idempotent, private and SQLite integrity is clean', (t) => {
   })
   assert.equal(
     store.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get().count,
-    5,
+    6,
+    '0.4.0 adds 006_run_reconciliation (additive columns only)',
   )
   store.close()
 })

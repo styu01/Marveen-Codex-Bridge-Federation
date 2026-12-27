@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Marveen Codex Bridge</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/dashboard/styles.css">
 </head>
 <body>
@@ -38,40 +39,72 @@
       <section class="cards" id="summary-cards"></section>
 
       <section class="panel">
-        <h2>Codex agentek</h2>
-        <div id="agents"></div>
-      </section>
-
-      <section class="panel settings-panel">
         <div class="section-heading">
           <div>
-            <h2>Agent modell, szerepkör és effort</h2>
-            <p class="muted">Csak a szerver allowlistáján szereplő és a Codex-fiókban aktuálisan elérhető modell választható. A sikeres mentés lezárja a régi Codex-threadet.</p>
+            <h2>Codex ügynökök</h2>
+            <p class="muted" id="agent-limits"></p>
           </div>
-          <button id="restore-settings" class="secondary" type="button" disabled>Előző beállítás visszaállítása</button>
+          <div class="heading-actions">
+            <button id="new-agent" type="button">Új ügynök</button>
+            <button id="restore-settings" class="secondary" type="button" disabled>Előző beállítás visszaállítása</button>
+          </div>
+        </div>
+        <div id="agent-cards" class="agent-grid"></div>
+        <p id="agents-status" class="muted" aria-live="polite"></p>
+      </section>
+
+      <section class="panel settings-panel" id="agent-editor" hidden>
+        <div class="section-heading">
+          <div>
+            <h2 id="editor-title">Ügynök</h2>
+            <p class="muted">Csak a szerver allowlistáján szereplő és a Codex-fiókban aktuálisan elérhető modell választható. A mentés csak ezt az ügynököt érinti: a többi ügynök fut tovább, ennek az ügynöknek a következő feladata új Codex-szálon indul.</p>
+          </div>
+          <button id="close-editor" class="secondary" type="button">Bezárás</button>
+        </div>
+        <div class="tabs" role="tablist">
+          <button id="tab-settings" class="tab active" type="button" role="tab" aria-selected="true">Beállítások</button>
+          <button id="tab-skills" class="tab" type="button" role="tab" aria-selected="false">Skillek</button>
         </div>
         <form id="agent-settings-form">
-          <div class="settings-meta" id="settings-current"></div>
           <label for="settings-actor">Módosító neve</label>
           <input id="settings-actor" name="actor" maxlength="80" autocomplete="name" required>
+          <div id="new-agent-fields" hidden>
+            <label for="settings-agent-id">Azonosító (kisbetű, szám, kötőjel; később nem változtatható, archiválás után sem használható újra)</label>
+            <input id="settings-agent-id" name="agentId" maxlength="32" pattern="[a-z][a-z0-9_-]{1,31}" autocomplete="off">
+          </div>
+          <label for="settings-display-name">Megjelenő név</label>
+          <input id="settings-display-name" name="displayName" maxlength="120" required>
           <label for="settings-model">Codex modell</label>
           <select id="settings-model" name="model" required></select>
           <label for="settings-effort">Reasoning effort</label>
           <select id="settings-effort" name="reasoningEffort" required></select>
+          <label for="settings-summary">Rövid leírás a Marveen katalógusba (mire való)</label>
+          <input id="settings-summary" name="capabilitySummary" maxlength="600">
+          <label class="checkbox"><input id="settings-web-search" name="webSearchEnabled" type="checkbox"> Webes olvasás (nyilvános weboldalak a Codex saját eszközével; a homokozó hálózata zárva marad; csatlakozóval együtt nem kapcsolható be)</label>
           <label for="settings-role">Developer instructions (szerepkör)</label>
           <textarea id="settings-role" name="developerInstructions" rows="14" maxlength="102400" required></textarea>
           <div class="form-actions">
-            <button id="save-settings" type="submit">Módosítás mentése</button>
+            <button id="save-settings" type="submit">Mentés</button>
             <span id="settings-status" class="muted" aria-live="polite"></span>
           </div>
         </form>
+        <div id="skills-tab" hidden>
+          <p class="muted">A skill az ügynök munkakönyvtárába másolódik (.agents/skills), másik ügynök nem látja. Csak átnézett, a könyvtárba felvett skill rendelhető hozzá. A Marveen katalógus ügynökönként legfeljebb 6 skillt mutat.</p>
+          <div id="skill-choices"></div>
+          <div class="form-actions">
+            <button id="save-skills" type="button">Skillek mentése</button>
+            <button id="verify-skills" class="secondary" type="button">Kipróbálás (mit lát a Codex?)</button>
+            <span id="skills-status" class="muted" aria-live="polite"></span>
+          </div>
+          <pre id="skills-verification" class="verification" hidden></pre>
+        </div>
       </section>
 
       <section class="panel">
         <h2>Beállítási auditnapló</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Idő</th><th>Ki</th><th>Művelet</th><th>Modell</th><th>Effort</th><th>Eredmény</th></tr></thead>
+            <thead><tr><th>Idő</th><th>Ki</th><th>Művelet</th><th>Ügynök</th><th>Modell</th><th>Effort</th><th>Eredmény</th></tr></thead>
             <tbody id="settings-audit"></tbody>
           </table>
         </div>
@@ -86,7 +119,7 @@
         <h2>Legutóbbi futások</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Agent</th><th>Modell</th><th>Effort</th><th>Állapot</th><th>Run</th><th>Frissítve</th></tr></thead>
+            <thead><tr><th>Ügynök</th><th>Modell</th><th>Effort</th><th>Állapot</th><th>Run</th><th>Frissítve</th></tr></thead>
             <tbody id="runs"></tbody>
           </table>
         </div>

@@ -22,8 +22,20 @@ function mapRun(row) {
     createdAtMs: row.created_at_ms,
     updatedAtMs: row.updated_at_ms,
     finishedAtMs: row.finished_at_ms,
+    // NEEDS_RECONCILIATION: the provider may or may not have run this turn; it is never replayed.
+    needsReconciliation: row.state === 'interrupted_unknown' && !row.reconciled_at_ms,
+    reconciliation: row.reconciled_at_ms
+      ? {
+          atMs: row.reconciled_at_ms,
+          by: row.reconciled_by,
+          outcome: row.reconciliation_outcome,
+          note: row.reconciliation_note,
+        }
+      : null,
   }
 }
+
+export const RECONCILIATION_OUTCOMES = Object.freeze(['completed_manually', 'resubmitted_manually', 'abandoned'])
 
 function mapArtifact(row) {
   if (!row) return null
@@ -242,12 +254,35 @@ export class CodexRuntimeState {
     `).get(idempotencyKey))
   }
 
-  listRuns({ state = null, agentId = null, limit = 100 } = {}) {
+  reconcileRun({ runId, actor, outcome, note = '' }) {
+    if (!RECONCILIATION_OUTCOMES.includes(outcome)) {
+      throw Object.assign(new Error('outcome must be completed_manually, resubmitted_manually or abandoned'), { code: 'invalid_outcome', status: 400 })
+    }
+    if (typeof actor !== 'string' || actor.trim().length === 0 || actor.length > 80 || /[\r\n\0]/.test(actor)) {
+      throw Object.assign(new Error('actor must be a non-empty single-line name'), { code: 'invalid_actor', status: 400 })
+    }
+    if (typeof note !== 'string' || note.length > 2000 || note.includes('\0')) {
+      throw Object.assign(new Error('note must be at most 2000 characters'), { code: 'invalid_note', status: 400 })
+    }
+    const now = this.clock()
+    const changed = this.db.prepare(`
+      UPDATE codex_runtime_runs
+      SET reconciled_at_ms = ?, reconciled_by = ?, reconciliation_outcome = ?, reconciliation_note = ?, updated_at_ms = ?
+      WHERE run_id = ? AND state = 'interrupted_unknown' AND reconciled_at_ms IS NULL
+    `).run(now, actor.trim(), outcome, note, now, runId).changes
+    if (changed !== 1) {
+      throw Object.assign(new Error('run does not need reconciliation'), { code: 'not_reconcilable', status: 409 })
+    }
+    return mapRun(this.db.prepare('SELECT * FROM codex_runtime_runs WHERE run_id = ?').get(runId))
+  }
+
+  listRuns({ state = null, agentId = null, limit = 100, needsReconciliation = false } = {}) {
     const boundedLimit = Number.isSafeInteger(limit)
       ? Math.min(Math.max(limit, 1), 500)
       : 100
     const clauses = []
     const parameters = []
+    if (needsReconciliation) clauses.push("state = 'interrupted_unknown' AND reconciled_at_ms IS NULL")
     if (state !== null) {
       clauses.push('state = ?')
       parameters.push(state)
@@ -371,6 +406,8 @@ export class CodexRuntimeState {
   }
 
   close() {
+    // idempotent: an abandoned start may close a state a newer start already closed (0.3.13)
+    if (this.db.open === false) return
     this.db.pragma('wal_checkpoint(TRUNCATE)')
     this.db.close()
   }

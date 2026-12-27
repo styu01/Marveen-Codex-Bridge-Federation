@@ -15,6 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { entryPath, openDirectoryBeneath, openRootDirectory } from './workspace-fs.mjs'
 import {
   basename,
   dirname,
@@ -171,6 +172,24 @@ function ensurePrivateDirectory(path) {
   chmodSync(path, 0o700)
 }
 
+function readWorkspaceFile(workspaceRoot, relativePath, maxBytes) {
+  const parts = relativePath.split('/')
+  const leaf = parts.pop()
+  let rootFd
+  let parentFd
+  try {
+    rootFd = openRootDirectory(workspaceRoot)
+    parentFd = parts.length > 0 ? openDirectoryBeneath(rootFd, parts) : rootFd
+    return readStableFile(entryPath(parentFd, leaf), maxBytes)
+  } catch (error) {
+    if (typeof error?.code === 'string' && error.code.startsWith('image_artifact_')) throw error
+    throw errorWithCode('image_artifact_symlink_rejected', 'Artifact path must be a regular file inside the workspace, reached without a link', error)
+  } finally {
+    if (parentFd !== undefined && parentFd !== rootFd) closeSync(parentFd)
+    if (rootFd !== undefined) closeSync(rootFd)
+  }
+}
+
 function readStableFile(path, maxBytes) {
   const noFollow = constants.O_NOFOLLOW ?? 0
   let fd
@@ -228,6 +247,11 @@ export class ArtifactManager {
     ensurePrivateDirectory(this.storageRoot)
   }
 
+  setAgents(agents) {
+    this.agents = new Map(agents.map((agent) => [agent.id, agent]))
+  }
+
+
   register({
     runId,
     agentId,
@@ -246,23 +270,10 @@ export class ArtifactManager {
         'expectedSha256 must be a lowercase SHA-256 digest',
       )
     }
-    const workspaceRoot = realpathSync(agent.workspacePath)
-    const sourcePath = resolve(workspaceRoot, relativePath)
-    if (!inside(workspaceRoot, sourcePath)) {
-      throw errorWithCode(
-        'image_artifact_outside_workspace',
-        'Generated image is outside the configured agent workspace',
-      )
-    }
-    assertNoSymlinkTraversal(workspaceRoot, relativePath)
-    const canonicalSource = realpathSync(sourcePath)
-    if (!inside(workspaceRoot, canonicalSource) || canonicalSource !== sourcePath) {
-      throw errorWithCode(
-        'image_artifact_outside_workspace',
-        'Generated image is outside the configured agent workspace',
-      )
-    }
-    const bytes = readStableFile(canonicalSource, this.maxBytes)
+    // The file is reached by descriptors from the workspace root, every component O_NOFOLLOW, and read from the
+    // descriptor it was opened with (security audit run-4): a directory the agent swaps for a link between a check
+    // and the read can no longer point the Bridge at another agent's workspace.
+    const bytes = readWorkspaceFile(realpathSync(agent.workspacePath), relativePath, this.maxBytes)
     const inspection = inspectPng(bytes, { maxPixels: this.maxPixels })
     const digest = createHash('sha256').update(bytes).digest('hex')
     if (expectedSha256 !== undefined && digest !== expectedSha256) {

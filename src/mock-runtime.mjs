@@ -25,6 +25,23 @@ export class MockCodexRuntime {
     return [...this.agents.values()].map((agent) => ({ ...agent }))
   }
 
+  selectableModels() {
+    return [...new Set([...this.agents.values()].map((agent) => agent.model).concat(this.extraModels ?? []))]
+  }
+
+  assertModelSelectable(model) {
+    if (!this.selectableModels().includes(model)) {
+      throw Object.assign(new Error(`Model ${model} is unavailable`), { code: 'model_unavailable', status: 409 })
+    }
+    return model
+  }
+
+  async applyAgents(agents) {
+    if (this.failApply) throw Object.assign(new Error('runtime rejected the agent set'), { code: 'runtime_apply_failed', status: 503 })
+    this.agents = new Map(agents.map((agent) => [agent.id, { ...agent }]))
+    return { agentIds: agents.map((agent) => agent.id) }
+  }
+
   listRuns({ state = null, agentId = null, limit = 100 } = {}) {
     return [...this.runs.values()]
       .map(({ result }) => ({

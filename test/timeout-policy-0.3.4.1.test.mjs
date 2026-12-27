@@ -1,3 +1,4 @@
+import './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, symlinkSync, statSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -32,13 +33,13 @@ function setup(t) {
   return {root,c,path,save}
 }
 
-test('0.3.4.1 defaults both Codex turn and runtime lease to forty-five minutes',t=>{
+test('0.4.0 defaults both Codex turn and runtime lease to sixty minutes (the 0.3.4.1 migration below still writes 45)',t=>{
   const {path}=setup(t)
   const cfg=loadServiceConfig(path)
-  assert.equal(cfg.codex.turnTimeoutMs,FORTY_FIVE_MINUTES)
-  assert.equal(cfg.workers.runtimeLeaseMs,FORTY_FIVE_MINUTES)
+  assert.equal(cfg.codex.turnTimeoutMs,60*60*1000)
+  assert.equal(cfg.workers.runtimeLeaseMs,60*60*1000)
   const worker=new FederationInboxOrchestrator({store:{},runtime:{run(){}},systemId:'codex',workerId:'w'})
-  assert.equal(worker.leaseMs,FORTY_FIVE_MINUTES)
+  assert.equal(worker.leaseMs,60*60*1000)
   assert.equal(worker.heartbeatIntervalMs,30_000)
 })
 

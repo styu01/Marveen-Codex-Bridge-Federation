@@ -15,9 +15,10 @@ Environment=CODEX_HOME=@CODEX_HOME@
 WorkingDirectory=@RELEASE_ROOT@
 Restart=on-failure
 RestartSec=5
-# Allow in-flight, heartbeating Codex turns to finish (15 minute turn timeout
-# plus startup and cleanup). A forced stop still produces indeterminate runs.
-TimeoutStopSec=1900
+# Allow in-flight, heartbeating Codex turns to finish: a turn may take up to
+# 60 minutes (3600 s), plus the 15 s interrupt grace, startup and cleanup.
+# A forced stop still produces indeterminate runs (never replayed).
+TimeoutStopSec=3900
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

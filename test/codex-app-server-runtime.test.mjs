@@ -1,3 +1,4 @@
+import { isTaskTurn } from './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import {
   mkdtempSync,
@@ -116,20 +117,26 @@ test('real App Server protocol handshake and persistent idempotent run succeed',
   assert.equal(duplicate.response, first.response)
   assert.equal(duplicate.duplicate, true)
   const messages = protocol(env.protocolLog)
-  assert.equal(messages.filter((item) => item.method === 'turn/start').length, 1)
+  assert.equal(messages.filter(isTaskTurn).length, 1)
   assert.equal(
     messages.find((item) => item.method === 'thread/start')
       .params.config.model_reasoning_effort,
     'high',
   )
-  assert.equal(
-    messages.find((item) => item.method === 'turn/start')
-      .params.sandboxPolicy.type,
-    'readOnly',
-  )
+  // 0.3.6: the agent runs under its own permission profile; the legacy sandbox fields (which replace the
+  // profile with a whole-disk-readable policy) are never sent.
+  const threadStart = messages.find((item) => item.method === 'thread/start').params
+  const turnStart = messages.find(isTaskTurn).params
+  assert.equal('sandbox' in threadStart, false)
+  assert.equal('sandboxPolicy' in turnStart, false)
+  assert.equal(threadStart.config.default_permissions, 'marveen_bridge_programozo')
+  const filesystem = threadStart.config.permissions.marveen_bridge_programozo.filesystem
+  assert.equal(filesystem[':minimal'], 'read')
+  assert.equal(filesystem[':workspace_roots'], 'read', 'a read-only agent gets a read-only workspace')
+  assert.equal(threadStart.config.shell_environment_policy.inherit, 'core')
 })
 
-test('thread survives complete App Server and runtime restart', async (t) => {
+test('a thread is resumed inside its App Server session only; an App Server restart or a new Bridge process opens a new thread (0.3.8, audit run-4)', async (t) => {
   const env = setup(t)
   const firstRuntime = env.create()
   await firstRuntime.start()
@@ -139,8 +146,35 @@ test('thread survives complete App Server and runtime restart', async (t) => {
     context: {},
     idempotencyKey: 'thread-before',
   })
+  // the same App Server session: the thread is resumed
+  await firstRuntime.run({
+    agentId: 'programozo',
+    prompt: 'THREAD_SAME_SESSION',
+    context: {},
+    idempotencyKey: 'thread-same-session',
+  })
+  let messages = protocol(env.protocolLog)
+  assert.equal(messages.filter((item) => item.method === 'thread/start').length, 1)
+  assert.equal(messages.filter((item) => item.method === 'thread/resume').length, 1)
+  const startedId = messages.find((item) => item.method === 'thread/start')
+  const resumedId = messages.find((item) => item.method === 'thread/resume')
+  assert.equal(resumedId.params.threadId.length > 0, true)
+  assert.equal(startedId.params.model, resumedId.params.model)
+  // the App Server restarts in the same process: a new thread (audit run-4, world_state of this session only)
+  await firstRuntime.stop()
+  await firstRuntime.start()
+  await firstRuntime.run({
+    agentId: 'programozo',
+    prompt: 'THREAD_AFTER_APP_SERVER_RESTART',
+    context: {},
+    idempotencyKey: 'thread-same-process',
+  })
+  messages = protocol(env.protocolLog)
+  assert.equal(messages.filter((item) => item.method === 'thread/start').length, 2)
+  assert.equal(messages.filter((item) => item.method === 'thread/resume').length, 1)
   await firstRuntime.stop()
 
+  // a new Bridge process has a new random verification code, so the old thread is not resumed
   const secondRuntime = env.create()
   await secondRuntime.start()
   t.after(() => secondRuntime.stop())
@@ -150,13 +184,9 @@ test('thread survives complete App Server and runtime restart', async (t) => {
     context: {},
     idempotencyKey: 'thread-after',
   })
-  const messages = protocol(env.protocolLog)
-  assert.equal(messages.filter((item) => item.method === 'thread/start').length, 1)
+  messages = protocol(env.protocolLog)
+  assert.equal(messages.filter((item) => item.method === 'thread/start').length, 3)
   assert.equal(messages.filter((item) => item.method === 'thread/resume').length, 1)
-  const startedId = messages.find((item) => item.method === 'thread/start')
-  const resumedId = messages.find((item) => item.method === 'thread/resume')
-  assert.equal(resumedId.params.threadId.length > 0, true)
-  assert.equal(startedId.params.model, resumedId.params.model)
 })
 
 test('crash after turn submission becomes indeterminate and is never replayed', async (t) => {
@@ -187,7 +217,7 @@ test('crash after turn submission becomes indeterminate and is never replayed', 
     (error) => error.code === 'runtime_indeterminate',
   )
   assert.equal(
-    protocol(env.protocolLog).filter((item) => item.method === 'turn/start').length,
+    protocol(env.protocolLog).filter(isTaskTurn).length,
     1,
   )
   const state = new CodexRuntimeState(env.database, { betterSqlite3Path })
@@ -271,4 +301,30 @@ test('version, login and model incompatibility each fail closed', async (t) => {
     missingModel.create().start(),
     (error) => error.code === 'model_unavailable',
   )
+})
+
+test('0.4.0 NEEDS_RECONCILIATION: an uncertain turn is listed, an operator records the outcome once, it is still never replayed', async (t) => {
+  const env = setup(t)
+  const first = env.create()
+  await first.start()
+  await assert.rejects(first.run({ agentId: 'programozo', prompt: 'CRASH_AFTER_SUBMISSION', context: {}, idempotencyKey: 'uncertain-run' }), /exited during a turn/)
+  await first.stop()
+  const second = env.create()
+  await second.start()
+  t.after(() => second.stop())
+  const pending = second.listRuns({ needsReconciliation: true })
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].needsReconciliation, true)
+  assert.equal(pending[0].state, 'interrupted_unknown')
+  assert.throws(() => second.reconcileRun({ runId: pending[0].runId, actor: 'BELA', outcome: 'replay_now' }), (error) => error.code === 'invalid_outcome')
+  const reconciled = second.reconcileRun({ runId: pending[0].runId, actor: 'BELA', outcome: 'resubmitted_manually', note: 'Kezzel ujrakuldve' })
+  assert.equal(reconciled.needsReconciliation, false)
+  assert.deepEqual({ by: reconciled.reconciliation.by, outcome: reconciled.reconciliation.outcome }, { by: 'BELA', outcome: 'resubmitted_manually' })
+  assert.deepEqual(second.listRuns({ needsReconciliation: true }), [])
+  assert.throws(() => second.reconcileRun({ runId: pending[0].runId, actor: 'BELA', outcome: 'abandoned' }), (error) => error.code === 'not_reconcilable' && error.status === 409)
+  await assert.rejects(
+    second.run({ agentId: 'programozo', prompt: 'CRASH_AFTER_SUBMISSION', context: {}, idempotencyKey: 'uncertain-run' }),
+    (error) => error.code === 'runtime_indeterminate',
+  )
+  assert.equal(protocol(env.protocolLog).filter(isTaskTurn).length, 1)
 })

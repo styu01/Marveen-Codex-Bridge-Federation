@@ -1,3 +1,4 @@
+import { isTaskTurn } from './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import {
@@ -131,7 +132,7 @@ async function send(baseUrl, ref, content) {
   })
 }
 
-test('full Federation service uses Codex App Server and resumes thread after restart', async (t) => {
+test('full Federation service uses Codex App Server; a service restart opens a new, checked thread (0.3.8, BELA 11974)', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'codex-phase4-fed-e2e-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'runtime'))
@@ -174,11 +175,21 @@ test('full Federation service uses Codex App Server and resumes thread after res
   assert.equal(marveenPeer.received[0].payload.from, 'codex/programozo')
   assert.equal(marveenPeer.received[0].payload.to, 'bela')
 
-  const methods = readFileSync(protocolLog, 'utf8')
+  const messages = readFileSync(protocolLog, 'utf8')
     .trim()
     .split('\n')
-    .map((line) => JSON.parse(line).method)
-  assert.equal(methods.filter((method) => method === 'thread/start').length, 1)
-  assert.equal(methods.filter((method) => method === 'thread/resume').length, 1)
-  assert.equal(methods.filter((method) => method === 'turn/start').length, 2)
+    .map((line) => JSON.parse(line))
+  const methods = messages.map((message) => message.method)
+  // a new process has a new random verification code: a new thread, checked again
+  assert.equal(methods.filter((method) => method === 'thread/start').length, 2)
+  assert.equal(methods.filter((method) => method === 'thread/resume').length, 0)
+  const starts = messages.filter((message) => message.method === 'thread/start')
+  const codeOf = (start) => /verification code `([0-9a-f]{12})`/.exec(start.params.developerInstructions)?.[1]
+  assert.ok(codeOf(starts[0]) && codeOf(starts[1]) && codeOf(starts[0]) !== codeOf(starts[1]))
+  assert.equal(messages.filter(isTaskTurn).length, 2)
+  assert.equal(methods.filter((method) => method === 'turn/start').length, 4, 'one tool-policy check per thread per process')
+  // the verification code never reaches the Marveen peer
+  for (const received of marveenPeer.received) {
+    for (const start of starts) assert.ok(!JSON.stringify(received.payload).includes(codeOf(start)))
+  }
 })

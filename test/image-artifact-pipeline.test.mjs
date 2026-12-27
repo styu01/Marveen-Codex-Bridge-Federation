@@ -1,3 +1,4 @@
+import './helpers/fake-codex-env.mjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import {

@@ -33,7 +33,8 @@ test('Codex stderr is bounded and credential-shaped values are redacted', () => 
 })
 
 test('production runtime module forwards the service event callback', () => {
-  const onEvent = () => {}
+  const seen = []
+  const onEvent = (name, details) => seen.push({ name, details })
   const runtime = createRuntime({
     config: {
       agents: [{
@@ -45,7 +46,10 @@ test('production runtime module forwards the service event callback', () => {
     environment: {},
     onEvent,
   })
-  assert.equal(runtime.onEvent, onEvent)
+  // the service callback receives every runtime event (the runtime wraps it to forward alerts, R-L3)
+  assert.equal(runtime.emitEvent, onEvent)
+  runtime.onEvent('probe_event', { value: 1 })
+  assert.deepEqual(seen, [{ name: 'probe_event', details: { value: 1 } }])
 })
 
 test('unexpected Codex exit reports only a sanitized bounded stderr tail', async (t) => {

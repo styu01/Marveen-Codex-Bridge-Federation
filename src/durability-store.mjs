@@ -260,6 +260,24 @@ export class FederationDurabilityStore {
         }
       }
 
+      // Admission limits are checked in the same transaction as the insert, after the duplicate check: a
+      // retried delivery of an already accepted message is never refused because the queue filled up since.
+      const limits = input.limits ?? null
+      if (limits) {
+        const open = this.db.prepare(`
+          SELECT to_agent, COUNT(*) AS count FROM federation_inbox
+          WHERE state IN ('accepted', 'dispatched') GROUP BY to_agent
+        `).all()
+        const total = open.reduce((sum, row) => sum + row.count, 0)
+        const forAgent = open.find((row) => row.to_agent === to)?.count ?? 0
+        if (Number.isSafeInteger(limits.maxQueuedPerAgent) && forAgent >= limits.maxQueuedPerAgent) {
+          throw new DurabilityError('agent_queue_full', `The queue of agent '${to}' is full`)
+        }
+        if (Number.isSafeInteger(limits.maxQueuedTotal) && total >= limits.maxQueuedTotal) {
+          throw new DurabilityError('bridge_queue_full', 'The Bridge queue is full')
+        }
+      }
+
       const result = this.db.prepare(`
         INSERT INTO federation_inbox(
           peer_id, peer_ref, payload_hash, from_address, to_agent, content,
@@ -365,7 +383,13 @@ export class FederationDurabilityStore {
     limit = 10,
     leaseMs = 60_000,
     maxAttempts = 3,
+    excludeAgents = [],
+    onePerAgent = false,
+    failureReplySystemId = null,
   }) {
+    if (!Array.isArray(excludeAgents) || excludeAgents.some((agent) => typeof agent !== 'string')) {
+      throw new TypeError('excludeAgents must be an array of agent ids')
+    }
     requiredString(workerId, 'workerId')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new TypeError('limit must be between 1 and 100')
@@ -392,6 +416,8 @@ export class FederationDurabilityStore {
                 completed_at_ms = ?, updated_at_ms = ?
             WHERE inbox_id = ? AND state = 'dispatched'
           `).run(timestamp, timestamp, row.inbox_id)
+          // the other way a task fails for good: the sender is answered as well
+          if (failureReplySystemId !== null) this.enqueueFailureReply(row, failureReplySystemId, 'runtime_lease_expired_max_attempts', timestamp)
         } else {
           this.db.prepare(`
             UPDATE federation_inbox
@@ -403,14 +429,25 @@ export class FederationDurabilityStore {
         }
       }
 
+      // onePerAgent: an agent runs at most one turn at a time, so a claim never takes a second item for an
+      // agent that is excluded (busy or paused in this process) or already has a dispatched item (any worker).
+      const skip = new Set(excludeAgents)
+      if (onePerAgent) {
+        for (const row of this.db.prepare(`
+          SELECT DISTINCT to_agent FROM federation_inbox WHERE state = 'dispatched'
+        `).all()) skip.add(row.to_agent)
+      }
+      const scanLimit = onePerAgent || skip.size > 0 ? Math.max(limit, 1000) : limit
       const ready = this.db.prepare(`
-        SELECT inbox_id FROM federation_inbox
+        SELECT inbox_id, to_agent FROM federation_inbox
         WHERE state = 'accepted' AND available_at_ms <= ?
         ORDER BY available_at_ms ASC, inbox_id ASC
         LIMIT ?
-      `).all(timestamp, limit)
+      `).all(timestamp, scanLimit)
       const claimed = []
       for (const candidate of ready) {
+        if (claimed.length >= limit) break
+        if (skip.has(candidate.to_agent)) continue
         const update = this.db.prepare(`
           UPDATE federation_inbox
           SET state = 'dispatched', attempts = attempts + 1,
@@ -425,6 +462,7 @@ export class FederationDurabilityStore {
         )
         if (update.changes !== 1) continue
         claimed.push(this.getInbox(candidate.inbox_id))
+        if (onePerAgent) skip.add(candidate.to_agent)
       }
       return claimed
     })
@@ -466,12 +504,24 @@ export class FederationDurabilityStore {
     maxDelayMs = 60_000,
     jitterRatio = 0.2,
     random = Math.random,
+    failureReplySystemId = null,
+    refundAttempt = false,
   }) {
     requiredString(workerId, 'workerId')
     requiredString(errorCode, 'errorCode')
     const timestamp = nowInteger(this.clock)
     return this.transaction(() => {
       const row = this.requireInboxLease(inboxId, workerId, timestamp)
+      if (refundAttempt && !forceTerminal) {
+        // back to the queue without counting the attempt (the runtime was unavailable, nothing ran)
+        this.db.prepare(`
+          UPDATE federation_inbox
+          SET state = 'accepted', lease_owner = NULL, lease_expires_at_ms = NULL,
+              attempts = MAX(attempts - 1, 0), error_code = ?, available_at_ms = ?, updated_at_ms = ?
+          WHERE inbox_id = ?
+        `).run(errorCode, timestamp + initialDelayMs, timestamp, inboxId)
+        return this.getInbox(inboxId)
+      }
       if (forceTerminal || row.attempts >= maxAttempts) {
         this.db.prepare(`
           UPDATE federation_inbox
@@ -479,6 +529,7 @@ export class FederationDurabilityStore {
               error_code = ?, completed_at_ms = ?, updated_at_ms = ?
           WHERE inbox_id = ?
         `).run(errorCode, timestamp, timestamp, inboxId)
+        if (failureReplySystemId !== null) this.enqueueFailureReply(row, failureReplySystemId, errorCode, timestamp)
       } else {
         const delayMs = computeBackoffMs({
           attempt: row.attempts,
@@ -598,6 +649,171 @@ export class FederationDurabilityStore {
         inbox: this.getInbox(inboxId),
         outbox: this.getOutbox(outboxRow.outbox_id),
       }
+    })
+  }
+
+  /**
+   * A short reply to the sender of a task that failed for good, so its thread can close: only
+   * the error code and the sender's own ref, no task or model content. Idempotent per inbox item.
+   */
+  enqueueFailureReply(inboxRow, systemId, errorCode, timestamp) {
+    if (!isValidSegment(systemId)) throw new TypeError('systemId is invalid')
+    const source = parseQualifiedId(inboxRow.from_address)
+    if (!source) return
+    const messageKey = `inbox:${inboxRow.inbox_id}:failure:v1`
+    const existing = this.db.prepare(`
+      SELECT outbox_id FROM federation_outbox WHERE peer_id = ? AND message_key = ?
+    `).get(inboxRow.peer_id, messageKey)
+    if (existing) return
+    const code = String(errorCode).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || 'runtime_failed'
+    const ref = typeof inboxRow.peer_ref === 'string' && inboxRow.peer_ref.length > 0
+      ? inboxRow.peer_ref.replace(/[^\x21-\x7e]/g, '').slice(0, 128)
+      : `inbox:${inboxRow.inbox_id}`
+    const content = `[Codex Bridge hiba] A feladat (ref: ${ref}) végleg nem teljesült. Hibakód: ${code}.`
+    const from = `${systemId}/${inboxRow.to_agent}`
+    const to = source.agent
+    const payloadHash = outboxHash({ from, to, content }, messageKey)
+    const inserted = this.db.prepare(`
+      INSERT INTO federation_outbox(
+        peer_id, message_key, payload_hash, from_address, to_agent, content,
+        peer_ref, available_at_ms, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(inboxRow.peer_id, messageKey, payloadHash, from, to, content, messageKey, timestamp, timestamp, timestamp)
+    this.insertEvent(Number(inserted.lastInsertRowid), 'enqueued', 0, { inboxId: inboxRow.inbox_id, failure: code })
+  }
+
+  /** The store clock (milliseconds), for callers that measure waits against stored timestamps. */
+  now() {
+    return nowInteger(this.clock)
+  }
+
+  /**
+   * Is a completion receipt bound to one of our delivered messages? Its msg_id must be the Marveen id (remote_id) of
+   * an outbox row to the same peer, sent by the agent the receipt is addressed to, to the agent the receipt is from.
+   */
+  /** The same binding as isBoundCompletionReceipt, before the message is stored (intake allowlist, KISPROGI M1). */
+  isBoundReceiptForIntake({ peerId, from, to, remoteId, systemId }) {
+    if (!isValidSegment(systemId)) return false
+    const source = parseQualifiedId(from)
+    if (!source) return false
+    const row = this.db.prepare(`
+      SELECT outbox_id FROM federation_outbox
+      WHERE peer_id = ? AND CAST(remote_id AS TEXT) = ? AND to_agent = ? AND from_address = ?
+    `).get(peerId, String(remoteId), source.agent, `${systemId}/${to}`)
+    return Boolean(row)
+  }
+
+  isBoundCompletionReceipt({ inboxId, remoteId, systemId }) {
+    const inbox = this.db.prepare('SELECT * FROM federation_inbox WHERE inbox_id = ?').get(inboxId)
+    if (!inbox || !isValidSegment(systemId)) return false
+    const source = parseQualifiedId(inbox.from_address)
+    if (!source) return false
+    const row = this.db.prepare(`
+      SELECT outbox_id FROM federation_outbox
+      WHERE peer_id = ? AND CAST(remote_id AS TEXT) = ? AND to_agent = ? AND from_address = ?
+    `).get(inbox.peer_id, String(remoteId), source.agent, `${systemId}/${inbox.to_agent}`)
+    return Boolean(row)
+  }
+
+  /**
+   * At start-up: the runtime leases an earlier Bridge process left behind (it crashed or was
+   * killed) expire now instead of after up to 60 minutes. Only leases of runtime workers other than the current one;
+   * the usual expiry path then returns each to the queue or fails it for good, and a turn that was already submitted
+   * is never replayed (the runtime marks it indeterminate after a process restart). Returns the number released.
+   */
+  releaseStaleRuntimeLeases({ currentWorkerId, workerPrefix = 'runtime-' }) {
+    requiredString(currentWorkerId, 'currentWorkerId')
+    const timestamp = nowInteger(this.clock)
+    return this.db.prepare(`
+      UPDATE federation_inbox
+      SET lease_expires_at_ms = ?, updated_at_ms = ?
+      WHERE state = 'dispatched' AND lease_owner IS NOT NULL AND lease_owner <> ?
+        AND substr(lease_owner, 1, ?) = ? AND lease_expires_at_ms > ?
+    `).run(timestamp, timestamp, currentWorkerId, workerPrefix.length, workerPrefix, timestamp).changes
+  }
+
+  /**
+   * The waiting work of paused agents: a task fails for good with one failure reply, so its
+   * sender knows it will not run and it no longer takes a place in the global queue limit; a bound completion
+   * receipt (an acknowledgement, not a task) is closed silently. isReceipt(row) decides from the content.
+   */
+  closeWaitingInboxOfAgents({ agentIds, errorCode, failureReplySystemId = null, isReceipt = () => false }) {
+    requiredString(errorCode, 'errorCode')
+    if (!Array.isArray(agentIds) || agentIds.length === 0) return { failed: 0, receipts: 0 }
+    const timestamp = nowInteger(this.clock)
+    return this.transaction(() => {
+      const placeholders = agentIds.map(() => '?').join(', ')
+      const rows = this.db.prepare(`
+        SELECT * FROM federation_inbox WHERE state = 'accepted' AND to_agent IN (${placeholders}) ORDER BY inbox_id
+      `).all(...agentIds)
+      let failed = 0
+      let receipts = 0
+      for (const row of rows) {
+        if (isReceipt(row)) {
+          receipts += this.db.prepare(`
+            UPDATE federation_inbox
+            SET state = 'completed', result_json = ?, error_code = NULL, lease_owner = NULL, lease_expires_at_ms = NULL,
+                completed_at_ms = ?, updated_at_ms = ?
+            WHERE inbox_id = ? AND state = 'accepted'
+          `).run(JSON.stringify({ receipt: true }), timestamp, timestamp, row.inbox_id).changes
+          continue
+        }
+        const changed = this.db.prepare(`
+          UPDATE federation_inbox
+          SET state = 'failed', lease_owner = NULL, lease_expires_at_ms = NULL,
+              error_code = ?, completed_at_ms = ?, updated_at_ms = ?
+          WHERE inbox_id = ? AND state = 'accepted'
+        `).run(errorCode, timestamp, timestamp, row.inbox_id).changes
+        if (changed === 1) {
+          failed += 1
+          if (failureReplySystemId !== null) this.enqueueFailureReply(row, failureReplySystemId, errorCode, timestamp)
+        }
+      }
+      return { failed, receipts }
+    })
+  }
+
+  /**
+   * Tasks that waited in the queue longer than olderThanMs while the runtime was down fail for good, each with one
+   * failure reply to its sender. Returns how many expired.
+   */
+  expireWaitingInbox({ olderThanMs, notBeforeMs = 0, errorCode, failureReplySystemId = null }) {
+    requiredString(errorCode, 'errorCode')
+    if (!Number.isSafeInteger(olderThanMs) || olderThanMs < 1) throw new TypeError('olderThanMs must be >= 1')
+    if (!Number.isSafeInteger(notBeforeMs) || notBeforeMs < 0) throw new TypeError('notBeforeMs must be >= 0')
+    const timestamp = nowInteger(this.clock)
+    // the wait starts at the later of the arrival and notBeforeMs (the start of the outage)
+    if (timestamp - notBeforeMs < olderThanMs) return 0
+    return this.transaction(() => {
+      const rows = this.db.prepare(`
+        SELECT * FROM federation_inbox WHERE state = 'accepted' AND created_at_ms <= ? ORDER BY inbox_id
+      `).all(timestamp - olderThanMs)
+      for (const row of rows) {
+        this.db.prepare(`
+          UPDATE federation_inbox
+          SET state = 'failed', lease_owner = NULL, lease_expires_at_ms = NULL,
+              error_code = ?, completed_at_ms = ?, updated_at_ms = ?
+          WHERE inbox_id = ? AND state = 'accepted'
+        `).run(errorCode, timestamp, timestamp, row.inbox_id)
+        if (failureReplySystemId !== null) this.enqueueFailureReply(row, failureReplySystemId, errorCode, timestamp)
+      }
+      return rows.length
+    })
+  }
+
+  /** Closes a claimed completion receipt (an acknowledgement, not a task): no run, no reply. */
+  completeClaimedInboxAsReceipt({ inboxId, workerId }) {
+    requiredString(workerId, 'workerId')
+    const timestamp = nowInteger(this.clock)
+    return this.transaction(() => {
+      this.requireInboxLease(inboxId, workerId, timestamp)
+      this.db.prepare(`
+        UPDATE federation_inbox
+        SET state = 'completed', result_json = ?, error_code = NULL, lease_owner = NULL, lease_expires_at_ms = NULL,
+            completed_at_ms = ?, updated_at_ms = ?
+        WHERE inbox_id = ?
+      `).run(JSON.stringify({ receipt: true }), timestamp, timestamp, inboxId)
+      return this.getInbox(inboxId)
     })
   }
 

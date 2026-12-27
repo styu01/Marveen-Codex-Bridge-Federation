@@ -3,6 +3,7 @@ import { loadServiceConfig } from './config.mjs'
 import { loadRuntimeModule } from './runtime-loader.mjs'
 import { FederationBridgeService } from './service.mjs'
 import { AgentSettingsManager } from './agent-settings-manager.mjs'
+import { eventLevel } from './event-log.mjs'
 
 function log(level, event, fields = {}) {
   process.stdout.write(`${JSON.stringify({
@@ -21,9 +22,10 @@ if (!runtimeModule) throw new Error('MARVEEN_CODEX_BRIDGE_RUNTIME_MODULE is requ
 const config = loadServiceConfig(configPath)
 const runtime = await loadRuntimeModule(runtimeModule, {
   config,
+  configPath,
   environment: process.env,
   onEvent(event, fields = {}) {
-    log(event === 'app_server_stderr' ? 'warn' : 'info', event, fields)
+    log(eventLevel(event, fields), event, fields)
   },
 })
 
@@ -32,7 +34,7 @@ const service = new FederationBridgeService({ config, runtime, settingsManager }
 if (typeof runtime.start === 'function') await runtime.start()
 const endpoint = await service.start()
 log('info', 'service_started', {
-  bridgeVersion: '0.3.5',
+  bridgeVersion: '0.4.0',
   host: endpoint.host,
   port: endpoint.port,
   systemId: config.systemId,

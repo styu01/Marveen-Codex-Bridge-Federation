@@ -154,7 +154,7 @@ async function startService(t, options = {}) {
   const peer = options.peer ?? await marveenPeer(t)
   const codexRuntime = options.runtime ?? runtime()
   const service = new FederationBridgeService({
-    config: config(root, peer),
+    config: { ...config(root, peer), ...(options.configOverrides ?? {}) },
     runtime: codexRuntime,
     driver: 'builtin',
     autoWorkers: options.autoWorkers ?? false,
@@ -207,7 +207,7 @@ test('complete Marveen -> Codex -> Marveen E2E succeeds exactly once', async (t)
   )
 })
 
-test('agent settings API is admin-only and requires explicit confirmation', async (t) => {
+test('agent settings API is admin-only; the unguarded PUT is retired; audit and restore stay', async (t) => {
   const calls = []
   const settingsManager = {
     current: () => ({
@@ -246,21 +246,16 @@ test('agent settings API is admin-only and requires explicit confirmation', asyn
   assert.equal(current.body.data.developerInstructions, 'Aktuális szerepkör.')
   assert.deepEqual(current.body.data.selectableModels, ['gpt-5.6-terra', 'gpt-5.6-sol'])
 
-  const unconfirmed = await jsonRequest(env.endpoint.baseUrl, path, {
-    method: 'PUT',
-    token: ADMIN_TOKEN,
-    body: { actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerep.', reasoningEffort: 'xhigh' },
-  })
-  assert.equal(unconfirmed.status, 409)
-  assert.equal(unconfirmed.body.error, 'confirmation_required')
-
-  const updated = await jsonRequest(env.endpoint.baseUrl, path, {
-    method: 'PUT',
-    token: ADMIN_TOKEN,
-    body: { actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerep.', reasoningEffort: 'xhigh', confirm: true },
-  })
-  assert.equal(updated.status, 200)
-  assert.equal(calls.at(-1)[0], 'update')
+  // the unguarded PUT is retired: 410 for every body, the manager is never called
+  for (const body of [
+    { actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerep.', reasoningEffort: 'xhigh' },
+    { actor: 'Istvan', model: 'gpt-5.6-sol', developerInstructions: 'Új szerep.', reasoningEffort: 'xhigh', confirm: true },
+  ]) {
+    const retired = await jsonRequest(env.endpoint.baseUrl, path, { method: 'PUT', token: ADMIN_TOKEN, body })
+    assert.equal(retired.status, 410)
+    assert.equal(retired.body.error, 'route_retired')
+  }
+  assert.equal(calls.some((call) => call[0] === 'update'), false, 'no settings change through the retired route')
 
   const audit = await jsonRequest(
     env.endpoint.baseUrl,
@@ -333,7 +328,7 @@ test('standalone dashboard is static, hardened and admin API remains authenticat
     { token: ADMIN_TOKEN },
   )
   assert.equal(summary.status, 200)
-  assert.equal(summary.body.data.bridgeVersion, '0.3.5')
+  assert.equal(summary.body.data.bridgeVersion, '0.4.0')
   assert.equal(summary.body.data.readiness.ready, true)
   assert.equal(summary.body.data.agents[0].id, 'programozo')
   assert.equal(Object.hasOwn(summary.body.data.counts, 'artifacts'), false)
@@ -396,9 +391,17 @@ test('runtime readiness failure returns 503 and preserves accepted inbox', async
     body: inbound(),
   })).status, 202)
   const tick = await env.service.tick()
-  assert.equal(tick.inbox.retried, 1)
+  // 0.3.10 K1: a runtime that is not ready takes no task; it waits in the queue without using up an attempt
+  assert.equal(tick.inbox.claimed, 0)
+  assert.equal(tick.inbox.reason, 'runtime_unavailable')
   assert.equal(env.service.store.listInbox()[0].state, 'accepted')
+  assert.equal(env.service.store.listInbox()[0].attempts, 0)
   assert.equal(env.service.store.listOutbox().length, 0)
+  // ready again: the waiting task runs
+  codexRuntime.setReady(true)
+  const after = await env.service.tick()
+  assert.equal(after.inbox.completed, 1)
+  assert.equal(env.service.store.listInbox()[0].state, 'completed')
 })
 
 test('invalid sender, unknown target, malformed JSON and oversized body fail closed', async (t) => {
@@ -453,3 +456,88 @@ test('automatic workers complete an accepted message without manual tick', async
   assert.equal(env.service.store.listInbox()[0].state, 'completed')
   assert.equal(env.service.store.listOutbox()[0].state, 'delivered')
 })
+
+test('0.3.11 K2: a full queue is refused with 503 and Retry-After; a duplicate of an accepted message is still accepted', async (t) => {
+  const codexRuntime = runtime()
+  codexRuntime.setReady(false)
+  const env = await startService(t, { runtime: codexRuntime, configOverrides: { limits: { maxQueuedPerAgent: 2, maxQueuedTotal: 2 } } })
+  for (const ref of ['q1', 'q2']) {
+    assert.equal((await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref }) })).status, 202)
+  }
+  const full = await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'q3' }) })
+  assert.equal(full.status, 503)
+  assert.match(full.body.error, /queue_full$/)
+  assert.equal((await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'q1' }) })).status, 202, 'a retried delivery is not refused')
+})
+
+test('0.4.0 (audit run-4): with several peers an agent takes work only from its own peer', async (t) => {
+  const env = await startService(t)
+  const own = await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'own-peer' }) })
+  assert.equal(own.status, 202, 'an agent without a different federationPeer takes the task')
+  env.service.config.agents = env.service.config.agents.map((agent) => ({ ...agent, federationPeer: 'other-peer' }))
+  const foreign = await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'foreign-peer' }) })
+  assert.equal(foreign.status, 403)
+  assert.equal(foreign.body.error, 'agent_not_for_peer')
+})
+
+test('0.3.12 T13-T16: queue limit boundaries, dispatched rows count, Retry-After, maxWait reaches the orchestrator', async (t) => {
+  for (const [perAgent, total] of [[2, 5], [5, 2]]) {
+    const codexRuntime = runtime()
+    codexRuntime.setReady(false)
+    const env = await startService(t, { runtime: codexRuntime, configOverrides: { limits: { maxQueuedPerAgent: perAgent, maxQueuedTotal: total } } })
+    const limit = Math.min(perAgent, total)
+    for (let i = 0; i < limit; i += 1) {
+      assert.equal((await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: `b${perAgent}-${i}` }) })).status, 202, `${perAgent}/${total} #${i}`)
+    }
+    const full = await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: `b${perAgent}-full` }) })
+    assert.equal(full.status, 503, `${perAgent}/${total}: refused exactly at the smaller limit`)
+    assert.equal(full.body.error, perAgent < total ? 'agent_queue_full' : 'bridge_queue_full')
+    assert.equal(full.headers.get('retry-after'), '60', 'T15: Retry-After header')
+  }
+  // T14: a dispatched (running) task still counts
+  const codexRuntime = runtime()
+  const env = await startService(t, { runtime: codexRuntime, configOverrides: { limits: { maxQueuedPerAgent: 1, maxQueuedTotal: 1 } } })
+  assert.equal((await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'd1' }) })).status, 202)
+  env.service.store.claimInbox({ workerId: 'busy', limit: 1, leaseMs: 60_000 })
+  assert.equal((await jsonRequest(env.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound({ ref: 'd2' }) })).status, 503)
+  // T16: the configured waiting limit reaches the orchestrator
+  const custom = await startService(t, { configOverrides: { workers: { ...env.service.config.workers, runtimeMaxWaitMs: 123_456 } } })
+  assert.equal(custom.service.inboxWorker.maxWaitMs, 123_456)
+})
+
+test('0.4.0: a restarted Bridge releases the runtime leases its previous process left behind', async (t) => {
+  const root = temporaryRoot(t)
+  const peer = await marveenPeer(t)
+  const first = await startService(t, { root, peer })
+  const accepted = await jsonRequest(first.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound() })
+  assert.equal(accepted.status, 202)
+  // the previous process took the task and died: its lease would block the agent for up to 60 minutes
+  const [claimed] = first.service.store.claimInbox({ workerId: 'runtime-1-previous-process', limit: 1, leaseMs: 3_600_000 })
+  assert.ok(claimed)
+  await first.service.stop()
+  const second = await startService(t, { root, peer })
+  assert.equal(second.service.releasedStaleLeases, 1)
+  const tick = await second.service.tick()
+  assert.equal(tick.inbox.claimed, 1, 'the task is taken over at once')
+})
+
+test('0.4.0: a second instance on the same port fails to start without taking the running instance\'s leases', async (t) => {
+  const root = temporaryRoot(t)
+  const peer = await marveenPeer(t)
+  const first = await startService(t, { root, peer })
+  const accepted = await jsonRequest(first.endpoint.baseUrl, '/api/federation/inbox', { method: 'POST', token: INBOUND_TOKEN, body: inbound() })
+  assert.equal(accepted.status, 202)
+  const [claimed] = first.service.store.claimInbox({ workerId: first.service.inboxWorker.workerId, limit: 1, leaseMs: 3_600_000 })
+  const leaseBefore = first.service.store.getInbox(claimed.inboxId).leaseExpiresAtMs
+  const second = new FederationBridgeService({
+    config: { ...config(root, peer), listen: { host: '127.0.0.1', port: first.endpoint.port } },
+    runtime: runtime(),
+    driver: 'builtin',
+    autoWorkers: false,
+  })
+  await assert.rejects(second.start(), (error) => error.code === 'EADDRINUSE')
+  assert.equal(second.releasedStaleLeases, undefined, 'it never reached the lease release')
+  assert.equal(first.service.store.getInbox(claimed.inboxId).leaseExpiresAtMs, leaseBefore, 'the running instance keeps its lease')
+  second.store.close()
+})
+
